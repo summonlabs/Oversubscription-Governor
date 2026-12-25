@@ -6,6 +6,27 @@ namespace oversub {
 namespace dist {
 namespace {
 
+// Enumerations travel as numbers. A number without a meaning is refused here and
+// never becomes an enumeration value.
+template <typename Enum>
+bool take_enum(u32 value, Enum last, Enum& out) {
+  if (value > static_cast<u32>(last)) return false;
+  out = static_cast<Enum>(value);
+  return true;
+}
+
+// Every record of a list needs its fixed number of bytes, so a count the frame
+// cannot hold is refused before any memory is reserved for it.
+bool count_fits(const ByteReader& r, u64 count, u64 bytes_per_record) {
+  return count <= static_cast<u64>(r.left()) / bytes_per_record;
+}
+
+constexpr u64 kResourceCapacityBytes = 6 * 8 + 4;
+constexpr u64 kGuaranteeBytes = 6 * 8 + 4 + 2;
+constexpr u64 kDemandRecordBytes = 7 * 8 + 4;
+constexpr u64 kResourceAccountingBytes = 13 * 8 + 2 * 4;
+constexpr u64 kIntentBytes = 5 * 8 + 4 * 4;
+
 void write_provenance(ByteWriter& w, const Provenance& provenance) {
   w.u64(provenance.publisher.value());
   w.u64(provenance.incarnation.value());
@@ -142,8 +163,7 @@ bool read_accounting(ByteReader& r, DomainAccounting& a) {
   }
   a.domain = OversubscriptionDomainId(domain);
   a.pool = PoolId(pool);
-  a.binding_constraint = static_cast<Constraint>(constraint);
-  return true;
+  return take_enum(constraint, Constraint::DomainNotCovered, a.binding_constraint);
 }
 
 void write_intent(ByteWriter& w, const CorrectiveIntent& intent) {
@@ -155,7 +175,9 @@ void write_intent(ByteWriter& w, const CorrectiveIntent& intent) {
   w.u64(intent.service_class.value());
   w.u64(intent.amount_units);
   w.u32(static_cast<u32>(intent.reason));
-  w.string(intent.rationale, kMaxDetailLength);
+  std::string rationale = intent.rationale;
+  if (rationale.size() > kMaxDetailLength) rationale.resize(kMaxDetailLength);
+  w.string(rationale, kMaxDetailLength);
 }
 
 bool read_intent(ByteReader& r, CorrectiveIntent& intent) {
@@ -171,14 +193,13 @@ bool read_intent(ByteReader& r, CorrectiveIntent& intent) {
       !r.string(intent.rationale, kMaxDetailLength)) {
     return false;
   }
-  intent.kind = static_cast<CorrectiveKind>(kind);
-  intent.target = static_cast<CorrectiveTarget>(target);
   intent.domain = OversubscriptionDomainId(domain);
   intent.resource = ResourceId(resource);
   intent.pool = PoolId(pool);
   intent.service_class = ServiceClassId(service_class);
-  intent.reason = static_cast<ReasonCode>(reason);
-  return true;
+  return take_enum(kind, CorrectiveKind::ResolveConflictingEvidence, intent.kind) &&
+         take_enum(target, CorrectiveTarget::ServiceClass, intent.target) &&
+         take_enum(reason, ReasonCode::Internal, intent.reason);
 }
 
 }  // namespace
@@ -200,6 +221,8 @@ const char* to_string(MessageType type) {
   }
   return "UNKNOWN";
 }
+
+bool known_reason(u32 value) { return value <= static_cast<u32>(ReasonCode::Internal); }
 
 void encode_hello(const HelloRequest& request, std::vector<u8>& out) {
   ByteWriter w;
@@ -269,10 +292,9 @@ bool decode_status(const std::vector<u8>& in, Status& out) {
   u32 reason = 0;
   std::string detail;
   if (!r.u32(code) || !r.u32(reason) || !r.string(detail, kMaxDetailLength) || !r.at_end()) return false;
-  out.code = static_cast<StatusCode>(code);
-  out.reason = static_cast<ReasonCode>(reason);
   out.detail = std::move(detail);
-  return true;
+  return take_enum(code, StatusCode::InternalError, out.code) &&
+         take_enum(reason, ReasonCode::Internal, out.reason);
 }
 
 void encode_publish_ack(const PublishAck& ack, std::vector<u8>& out) {
@@ -295,9 +317,8 @@ bool decode_publish_ack(const std::vector<u8>& in, PublishAck& out) {
       !r.string(out.detail, kMaxDetailLength) || !r.at_end()) {
     return false;
   }
-  out.code = static_cast<StatusCode>(code);
-  out.reason = static_cast<ReasonCode>(reason);
-  return true;
+  return take_enum(code, StatusCode::InternalError, out.code) &&
+         take_enum(reason, ReasonCode::Internal, out.reason);
 }
 
 void encode_revalidate_ack(const RevalidateAck& ack, std::vector<u8>& out) {
@@ -316,8 +337,7 @@ bool decode_revalidate_ack(const std::vector<u8>& in, RevalidateAck& out) {
   if (!r.boolean(out.valid) || !r.u32(reason) || !r.string(out.detail, kMaxDetailLength) || !r.at_end()) {
     return false;
   }
-  out.reason = static_cast<ReasonCode>(reason);
-  return true;
+  return take_enum(reason, ReasonCode::Internal, out.reason);
 }
 
 void encode_capacity_snapshot(const CapacitySnapshot& snapshot, std::vector<u8>& out) {
@@ -349,7 +369,7 @@ bool decode_capacity_snapshot(const std::vector<u8>& in, CapacitySnapshot& out) 
   if (!r.u64(domain) || !r.u64(generation) || !r.u64(epoch) || !r.u64(out.observed_tick) || !r.u64(count)) {
     return false;
   }
-  if (count > kHardMaxResourcesPerSnapshot) return false;
+  if (count > kHardMaxResourcesPerSnapshot || !count_fits(r, count, kResourceCapacityBytes)) return false;
   out.domain = OversubscriptionDomainId(domain);
   out.generation = CapacitySnapshotGeneration(generation);
   out.epoch = FabricEpoch(epoch);
@@ -367,7 +387,7 @@ bool decode_capacity_snapshot(const std::vector<u8>& in, CapacitySnapshot& out) 
     }
     resource.resource = ResourceId(id);
     resource.pool = PoolId(pool);
-    resource.health = static_cast<ResourceHealth>(health);
+    if (!take_enum(health, ResourceHealth::Failed, resource.health)) return false;
     resource.generation = ResourceGeneration(resource_generation);
     out.resources.push_back(resource);
   }
@@ -405,7 +425,7 @@ bool decode_reservation_snapshot(const std::vector<u8>& in, ReservationSnapshot&
   if (!r.u64(domain) || !r.u64(generation) || !r.u64(epoch) || !r.u64(out.observed_tick) || !r.u64(count)) {
     return false;
   }
-  if (count > kHardMaxGuaranteesPerSnapshot) return false;
+  if (count > kHardMaxGuaranteesPerSnapshot || !count_fits(r, count, kGuaranteeBytes)) return false;
   out.domain = OversubscriptionDomainId(domain);
   out.generation = ReservationSnapshotGeneration(generation);
   out.epoch = FabricEpoch(epoch);
@@ -464,7 +484,7 @@ bool decode_admission_snapshot(const std::vector<u8>& in, AdmissionSnapshot& out
   if (!r.u64(domain) || !r.u64(generation) || !r.u64(epoch) || !r.u64(out.observed_tick) || !r.u64(count)) {
     return false;
   }
-  if (count > kHardMaxDemandRecordsPerSnapshot) return false;
+  if (count > kHardMaxDemandRecordsPerSnapshot || !count_fits(r, count, kDemandRecordBytes)) return false;
   out.domain = OversubscriptionDomainId(domain);
   out.generation = AdmissionSnapshotGeneration(generation);
   out.epoch = FabricEpoch(epoch);
@@ -486,7 +506,7 @@ bool decode_admission_snapshot(const std::vector<u8>& in, AdmissionSnapshot& out
     record.resource = ResourceId(resource);
     record.pool = PoolId(pool);
     record.service_class = ServiceClassId(service_class);
-    record.kind = static_cast<DemandKind>(kind);
+    if (!take_enum(kind, DemandKind::Burst, record.kind)) return false;
     record.generation = AdmissionGeneration(record_generation);
     out.records.push_back(record);
   }
@@ -558,8 +578,10 @@ bool decode_decision(const std::vector<u8>& in, Decision& out) {
     return false;
   }
   out.id = DecisionId(id);
-  out.evaluation.outcome = static_cast<Outcome>(outcome);
-  out.evaluation.reason = static_cast<ReasonCode>(reason);
+  if (!take_enum(outcome, Outcome::ConflictingInput, out.evaluation.outcome) ||
+      !take_enum(reason, ReasonCode::Internal, out.evaluation.reason)) {
+    return false;
+  }
   out.evaluation.detail = std::move(detail);
   if (!read_accounting(r, out.evaluation.accounting)) return false;
   if (!r.boolean(out.evaluation.authority_valid) ||
@@ -569,7 +591,7 @@ bool decode_decision(const std::vector<u8>& in, Decision& out) {
   }
   if (!read_authority(r, out.evaluation.authority)) return false;
   if (!r.u64(resource_count)) return false;
-  if (resource_count > kMaxWireResources) return false;
+  if (resource_count > kMaxWireResources || !count_fits(r, resource_count, kResourceAccountingBytes)) return false;
   out.evaluation.resources.clear();
   out.evaluation.resources.reserve(static_cast<std::size_t>(resource_count));
   for (u64 i = 0; i < resource_count; ++i) {
@@ -588,13 +610,15 @@ bool decode_decision(const std::vector<u8>& in, Decision& out) {
     }
     resource.resource = ResourceId(resource_id);
     resource.pool = PoolId(pool);
-    resource.health = static_cast<ResourceHealth>(health);
-    resource.binding_constraint = static_cast<Constraint>(constraint);
+    if (!take_enum(health, ResourceHealth::Failed, resource.health) ||
+        !take_enum(constraint, Constraint::DomainNotCovered, resource.binding_constraint)) {
+      return false;
+    }
     out.evaluation.resources.push_back(resource);
   }
   u64 intent_count = 0;
   if (!r.u64(intent_count)) return false;
-  if (intent_count > kMaxWireIntents) return false;
+  if (intent_count > kMaxWireIntents || !count_fits(r, intent_count, kIntentBytes)) return false;
   out.evaluation.intents.clear();
   out.evaluation.intents.reserve(static_cast<std::size_t>(intent_count));
   for (u64 i = 0; i < intent_count; ++i) {
@@ -612,8 +636,10 @@ bool decode_decision(const std::vector<u8>& in, Decision& out) {
       !r.at_end()) {
     return false;
   }
-  out.raw_outcome = static_cast<Outcome>(raw);
-  out.effective_outcome = static_cast<Outcome>(effective);
+  if (!take_enum(raw, Outcome::ConflictingInput, out.raw_outcome) ||
+      !take_enum(effective, Outcome::ConflictingInput, out.effective_outcome)) {
+    return false;
+  }
   out.incarnation = IncarnationId(incarnation);
   out.epoch = FabricEpoch(epoch);
   return true;

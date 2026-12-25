@@ -45,6 +45,13 @@ class Socket {
   std::intptr_t native() const { return handle_; }
   void reset();
   void set_nodelay(bool enabled);
+  // A send that the peer does not take within this time fails.
+  void set_send_timeout(u32 milliseconds);
+  // Ends the sending direction. The peer still reads what was sent before.
+  void finish_sending();
+  // Ends both directions, which wakes a thread that is blocked in a receive on
+  // this socket. The handle stays open until reset().
+  void interrupt();
 
  private:
   std::intptr_t handle_{-1};
@@ -71,6 +78,9 @@ class FramedConnection {
   // FrameTruncated when the peer disappears mid-frame.
   Status recv_frame(u32& type, std::vector<u8>& payload);
   void close();
+  void set_send_timeout(u32 milliseconds) { socket_.set_send_timeout(milliseconds); }
+  void finish_sending() { socket_.finish_sending(); }
+  void interrupt() { socket_.interrupt(); }
   bool closed() const { return closed_; }
   std::intptr_t native() const { return socket_.native(); }
   const std::string& peer() const { return peer_; }

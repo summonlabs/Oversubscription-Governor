@@ -37,6 +37,8 @@ class WorkerClient {
   Status publish_capacity(CapacitySnapshot& snapshot, PublishAck& ack);
   Status publish_reservations(ReservationSnapshot& snapshot, PublishAck& ack);
   Status publish_admissions(AdmissionSnapshot& snapshot, PublishAck& ack);
+  // The result digest and the decision digest are recomputed from the received
+  // fields; a decision that does not match them is refused and never returned.
   Status evaluate(OversubscriptionDomainId domain, u64 tick, Decision& out);
   Status revalidate(const Decision& decision, RevalidateAck& ack);
   Status fence_publisher(PublisherId publisher, ReasonCode reason, Status& remote_status);

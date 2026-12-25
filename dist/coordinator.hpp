@@ -32,14 +32,16 @@ class Coordinator {
   Coordinator(const Coordinator&) = delete;
   Coordinator& operator=(const Coordinator&) = delete;
 
-  // Opens durable state and binds the listener, then serves connections on a
-  // background thread.
+  // Binds the listener and opens durable state, then serves connections on a
+  // background thread. A taken port leaves the durable state untouched.
   Status start(const CoordinatorOptions& options, OversubscriptionPolicy policy);
   // Blocks until a client requests shutdown (or stop() is called).
   Status wait_until_stopped();
   // Blocking single call: start + wait + stop. Used by the coordinator process.
   Status serve(const CoordinatorOptions& options, OversubscriptionPolicy policy);
-  // Requests shutdown, wakes the accept loop, and joins every worker thread.
+  // Requests shutdown, wakes the accept loop, and joins every worker thread. An
+  // idle connection is ended, a request in progress still receives its answer.
+  // Fails when the final durable save fails.
   Status stop();
 
   u16 port() const { return port_; }
@@ -49,16 +51,27 @@ class Coordinator {
 
  private:
   friend class CoordinatorTestPeer;
-  void accept_loop();
-  void handle_connection(FramedConnection connection);
-  void reap_handlers();
-  Status wake_listener();
-  void request_stop();
+  // One connection. Only its handler thread closes the socket; stop() may
+  // interrupt it while the handler waits in a receive, which the mutex decides.
+  struct Session {
+    FramedConnection connection;
+    std::mutex mutex;
+    bool receiving{false};
+    bool stopping{false};
+    std::atomic<bool> finished{false};
+  };
 
   struct Handler {
     std::thread thread;
-    std::shared_ptr<std::atomic<bool>> finished;
+    std::shared_ptr<Session> session;
   };
+
+  void accept_loop();
+  static Status receive(Session& session, u32& type, std::vector<u8>& payload);
+  void handle_connection(Session& session);
+  void reap_handlers();
+  Status wake_listener();
+  void request_stop();
 
   CoordinatorOptions options_;
   Governor governor_;
@@ -70,7 +83,7 @@ class Coordinator {
   std::atomic<u64> frames_{0};
   std::thread accept_thread_;
   std::vector<Handler> handlers_;
-  std::vector<std::string> peers_;
+  std::mutex lifecycle_mutex_;   // serializes start() and stop()
   std::mutex mutex_;
   std::condition_variable cv_;
   bool running_{false};

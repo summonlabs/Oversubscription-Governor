@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -78,8 +79,14 @@ Arguments parse(int argc, char** argv) {
     return args;
   }
   args.role = tokens[0];
+  std::set<std::string> seen;
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string& token = tokens[i];
+    if (!seen.insert(token).second) {
+      args.valid = false;
+      args.error = "repeated argument: " + token;
+      return args;
+    }
     auto next = [&](std::string& out) {
       if (i + 1 >= tokens.size()) {
         args.valid = false;
@@ -216,7 +223,8 @@ struct Report {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) return false;
     for (const auto& line : lines) out << line << "\n";
-    return static_cast<bool>(out);
+    out.close();   // a full disk only shows when the last bytes are written
+    return !out.fail();
   }
 };
 
@@ -365,6 +373,11 @@ int run_worker(const Arguments& args) {
       report.add("replay_code", to_string(replay_ack.code));
       report.add("replay_reason", to_string(replay_ack.reason));
       report.add("replay_duplicate", replay_ack.duplicate ? u64{1} : u64{0});
+      if (replay_ack.code != StatusCode::Ok && replay_ack.code != StatusCode::Duplicate) {
+        std::fprintf(stderr, "worker: replay rejected: %s\n", replay_ack.detail.c_str());
+        exit_code = 7;
+        break;
+      }
     }
 
     Decision decision;

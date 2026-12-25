@@ -5,7 +5,9 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -16,22 +18,87 @@ namespace {
 #if defined(_WIN32)
 std::wstring widen(const std::string& text) {
   if (text.empty()) return std::wstring();
-  const int size = ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+  // Paths that come from the standard library are in the system code page, not in
+  // UTF-8: text that is not valid UTF-8 is read in that code page.
+  UINT page = CP_UTF8;
+  int size = ::MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, text.c_str(), static_cast<int>(text.size()),
+                                   nullptr, 0);
+  if (size == 0) {
+    page = CP_ACP;
+    size = ::MultiByteToWideChar(page, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+  }
   std::wstring wide(static_cast<std::size_t>(size), L'\0');
-  ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), wide.data(), size);
+  ::MultiByteToWideChar(page, 0, text.c_str(), static_cast<int>(text.size()), wide.data(), size);
   return wide;
 }
 
 std::wstring quote(const std::string& text) {
   std::wstring wide = widen(text);
   std::wstring out = L"\"";
+  // The child splits its command line again: backslashes count twice before a
+  // quote, whether it belongs to the text or closes the argument.
+  std::size_t backslashes = 0;
   for (const wchar_t ch : wide) {
-    if (ch == L'"') out += L'\\';
+    if (ch == L'"') out.append(backslashes + 1, L'\\');
+    backslashes = ch == L'\\' ? backslashes + 1 : 0;
     out += ch;
   }
+  out.append(backslashes, L'\\');
   out += L"\"";
   return out;
 }
+
+// The standard streams of this process as handles a child may inherit. The child
+// receives these and nothing else: no socket, no file of the durable store.
+class SharedStreams {
+ public:
+  SharedStreams() = default;
+  SharedStreams(const SharedStreams&) = delete;
+  SharedStreams& operator=(const SharedStreams&) = delete;
+  ~SharedStreams() {
+    if (initialized_) ::DeleteProcThreadAttributeList(startup_.lpAttributeList);
+    for (const HANDLE handle : shared_) ::CloseHandle(handle);
+  }
+
+  bool prepare() {
+    startup_.StartupInfo.cb = sizeof(startup_);
+    startup_.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup_.StartupInfo.hStdInput = share(STD_INPUT_HANDLE);
+    startup_.StartupInfo.hStdOutput = share(STD_OUTPUT_HANDLE);
+    startup_.StartupInfo.hStdError = share(STD_ERROR_HANDLE);
+    if (shared_.empty()) return true;
+    SIZE_T bytes = 0;
+    (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    attributes_.resize(bytes);
+    startup_.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes_.data());
+    if (!::InitializeProcThreadAttributeList(startup_.lpAttributeList, 1, 0, &bytes)) return false;
+    initialized_ = true;
+    return ::UpdateProcThreadAttribute(startup_.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       shared_.data(), shared_.size() * sizeof(HANDLE), nullptr,
+                                       nullptr) != 0;
+  }
+
+  bool any() const { return !shared_.empty(); }
+  STARTUPINFOW* startup() { return &startup_.StartupInfo; }
+
+ private:
+  HANDLE share(DWORD which) {
+    const HANDLE own = ::GetStdHandle(which);
+    HANDLE copy = nullptr;
+    if (own == nullptr || own == INVALID_HANDLE_VALUE) return nullptr;
+    if (!::DuplicateHandle(::GetCurrentProcess(), own, ::GetCurrentProcess(), &copy, 0, TRUE,
+                           DUPLICATE_SAME_ACCESS)) {
+      return nullptr;
+    }
+    shared_.push_back(copy);
+    return copy;
+  }
+
+  STARTUPINFOEXW startup_{};
+  std::vector<unsigned char> attributes_;
+  std::vector<HANDLE> shared_;
+  bool initialized_{false};
+};
 #endif
 
 }  // namespace
@@ -101,14 +168,21 @@ Status ChildProcess::spawn(const ProcessSpec& spec) {
   }
   std::vector<wchar_t> mutable_command(command.begin(), command.end());
   mutable_command.push_back(L'\0');
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
+  STARTUPINFOW plain{};
+  plain.cb = sizeof(plain);
+  SharedStreams streams;
+  if (spec.inherit_output && !streams.prepare()) {
+    return Status::failure(StatusCode::IoError, ReasonCode::None,
+                           "cannot share the standard streams, error " + std::to_string(::GetLastError()));
+  }
+  const bool share = spec.inherit_output && streams.any();
   PROCESS_INFORMATION info{};
   const std::wstring working = spec.working_directory.empty() ? std::wstring() : widen(spec.working_directory);
-  const DWORD flags = spec.inherit_output ? 0 : CREATE_NO_WINDOW;
+  const DWORD flags = spec.inherit_output ? (share ? EXTENDED_STARTUPINFO_PRESENT : 0) : CREATE_NO_WINDOW;
   if (!::CreateProcessW(widen(spec.executable).c_str(), mutable_command.data(), nullptr, nullptr,
-                        spec.inherit_output ? TRUE : FALSE, flags,
-                        nullptr, working.empty() ? nullptr : working.c_str(), &startup, &info)) {
+                        share ? TRUE : FALSE, flags,
+                        nullptr, working.empty() ? nullptr : working.c_str(),
+                        share ? streams.startup() : &plain, &info)) {
     return Status::failure(StatusCode::IoError, ReasonCode::None,
                            "CreateProcess failed with error " + std::to_string(::GetLastError()));
   }
@@ -117,6 +191,13 @@ Status ChildProcess::spawn(const ProcessSpec& spec) {
   pid_ = static_cast<u32>(info.dwProcessId);
   return Status::success();
 #else
+  // Everything that allocates happens before the fork: another thread may hold the
+  // allocator's lock, and the child would wait for it for ever.
+  std::vector<char*> argv;
+  argv.reserve(spec.arguments.size() + 2);
+  argv.push_back(const_cast<char*>(spec.executable.c_str()));
+  for (const auto& argument : spec.arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+  argv.push_back(nullptr);
   const pid_t pid = ::fork();
   if (pid < 0) {
     return Status::failure(StatusCode::IoError, ReasonCode::None, "fork failed");
@@ -125,11 +206,11 @@ Status ChildProcess::spawn(const ProcessSpec& spec) {
     if (!spec.working_directory.empty()) {
       if (::chdir(spec.working_directory.c_str()) != 0) ::_exit(127);
     }
-    std::vector<char*> argv;
-    argv.reserve(spec.arguments.size() + 2);
-    argv.push_back(const_cast<char*>(spec.executable.c_str()));
-    for (const auto& argument : spec.arguments) argv.push_back(const_cast<char*>(argument.c_str()));
-    argv.push_back(nullptr);
+    if (!spec.inherit_output) {
+      const int silent = ::open("/dev/null", O_WRONLY);
+      if (silent < 0 || ::dup2(silent, STDOUT_FILENO) < 0 || ::dup2(silent, STDERR_FILENO) < 0) ::_exit(127);
+      if (silent > STDERR_FILENO) ::close(silent);
+    }
     ::execv(spec.executable.c_str(), argv.data());
     ::_exit(127);
   }
@@ -145,10 +226,13 @@ bool ChildProcess::running() {
   const DWORD result = ::WaitForSingleObject(static_cast<HANDLE>(handle_), 0);
   return result == WAIT_TIMEOUT;
 #else
-  int status = 0;
-  const pid_t result = ::waitpid(static_cast<pid_t>(os_pid_), &status, WNOHANG);
-  if (result == 0) return true;
-  return false;
+  // WNOWAIT leaves the exit status in place for wait().
+  siginfo_t info{};
+  int result = 0;
+  do {
+    result = ::waitid(P_PID, static_cast<id_t>(os_pid_), &info, WEXITED | WNOHANG | WNOWAIT);
+  } while (result != 0 && errno == EINTR);
+  return result == 0 && info.si_pid == 0;
 #endif
 }
 
@@ -170,7 +254,11 @@ Status ChildProcess::wait(u32& exit_code) {
   return Status::success();
 #else
   int status = 0;
-  if (::waitpid(static_cast<pid_t>(os_pid_), &status, 0) < 0) {
+  pid_t result = 0;
+  do {
+    result = ::waitpid(static_cast<pid_t>(os_pid_), &status, 0);
+  } while (result < 0 && errno == EINTR);
+  if (result < 0) {
     return Status::failure(StatusCode::IoError, ReasonCode::None, "waitpid failed");
   }
   exit_code = WIFEXITED(status) ? static_cast<u32>(WEXITSTATUS(status)) : 1u;

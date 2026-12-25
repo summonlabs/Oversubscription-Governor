@@ -1,5 +1,5 @@
 // Quiet telemetry is not permission. Evidence older than the policy's freshness
-// budget yields UNKNOWN authority, never a silently preserved boundary.
+// budget yields STALE and no authority, never a silently preserved boundary.
 #include "eg.hpp"
 
 int main() {
@@ -24,5 +24,5 @@ int main() {
   std::printf("authorized=%s outcome=%s\n",
               decision.new_oversubscription_authorized ? "true" : "false",
               to_string(decision.evaluation.outcome));
-  return decision.new_oversubscription_authorized ? 1 : 0;
+  return !decision.new_oversubscription_authorized && decision.evaluation.outcome == Outcome::Stale ? 0 : 1;
 }

@@ -150,6 +150,10 @@ Status validate_capacity_snapshot(const CapacitySnapshot& snapshot) {
     if (r.physical_capacity > kHardMaxCapacityUnits) {
       return out_of_range(ReasonCode::ResourceCapacityInvalid, "physical capacity out of bound");
     }
+    if (r.health != ResourceHealth::Unknown && r.health != ResourceHealth::Healthy &&
+        r.health != ResourceHealth::Degraded && r.health != ResourceHealth::Failed) {
+      return invalid(ReasonCode::InvalidField, "resource health is not a defined value");
+    }
     if (r.degraded_capacity_ppm > kPpmScale) {
       return out_of_range(ReasonCode::ResourceCapacityInvalid, "degraded capacity ppm out of bound");
     }
@@ -208,7 +212,7 @@ Status validate_admission_snapshot(const AdmissionSnapshot& snapshot) {
     if (!r.admission.valid() || !r.resource.valid() || !r.pool.valid() || !r.generation.valid()) {
       return invalid(ReasonCode::InvalidIdentity, "demand record identity unset");
     }
-    if (r.kind == DemandKind::Unknown) {
+    if (r.kind != DemandKind::Guaranteed && r.kind != DemandKind::Contingent && r.kind != DemandKind::Burst) {
       return malformed(ReasonCode::AdmissionKindConflict, "demand record has no kind");
     }
     if (r.committed_capacity > kHardMaxCapacityUnits || r.pending_capacity > kHardMaxCapacityUnits) {

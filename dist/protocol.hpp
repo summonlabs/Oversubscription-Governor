@@ -33,9 +33,15 @@ enum class MessageType : u32 {
 
 const char* to_string(MessageType type);
 
+// True for the reasons this version defines. Anything else in a frame is a
+// malformed payload.
+bool known_reason(u32 value);
+
 inline constexpr u32 kMaxDetailLength = 256;
-inline constexpr u32 kMaxWireIntents = 16;
-inline constexpr u32 kMaxWireResources = 64;
+// A decision travels complete: the client recomputes its digest, which covers
+// every resource and every intent the policy bounds allow.
+inline constexpr u32 kMaxWireIntents = kHardMaxCorrectiveIntents;
+inline constexpr u32 kMaxWireResources = kHardMaxResourcesPerDomain;
 
 struct HelloRequest {
   u32 protocol_version{kProtocolVersion};

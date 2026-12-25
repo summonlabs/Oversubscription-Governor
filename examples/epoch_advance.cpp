@@ -65,5 +65,8 @@ int main() {
   if (int code = eg::report(governor.evaluate(request, recovered), "evaluate")) return code;
   std::printf("after revalidation: outcome=%s authorized=%s\n", to_string(recovered.evaluation.outcome),
               recovered.new_oversubscription_authorized ? "true" : "false");
-  return recovered.new_oversubscription_authorized ? 0 : 1;
+  return state.fenced && !after.new_oversubscription_authorized && recovered.new_oversubscription_authorized &&
+                 !recovered.fenced
+             ? 0
+             : 1;
 }

@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <system_error>
 
@@ -28,18 +29,22 @@ inline SynthConfig base_config() {
   return config;
 }
 
-// Self-cleaning scratch directory for durable state.
+// Self-cleaning scratch directory for durable state. Every run has its own.
 class ScratchDirectory {
  public:
   explicit ScratchDirectory(const std::string& tag) {
-    std::error_code ec;
-    path_ = (std::filesystem::temp_directory_path(ec) / ("oversub-example-" + tag)).string();
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
+    std::random_device random;
+    for (int attempt = 0; attempt < 64 && path_.empty(); ++attempt) {
+      std::error_code ec;
+      const std::filesystem::path candidate =
+          std::filesystem::temp_directory_path(ec) /
+          ("oversub-example-" + tag + "-" + std::to_string(random()) + "-" + std::to_string(random()));
+      if (std::filesystem::create_directory(candidate, ec) && !ec) path_ = candidate.string();
+    }
   }
   ~ScratchDirectory() {
     std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
+    if (!path_.empty()) std::filesystem::remove_all(path_, ec);
   }
   ScratchDirectory(const ScratchDirectory&) = delete;
   ScratchDirectory& operator=(const ScratchDirectory&) = delete;

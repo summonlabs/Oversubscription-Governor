@@ -36,5 +36,6 @@ int main() {
               to_string(after.evaluation.outcome), report.valid ? "true" : "false",
               to_string(report.reason));
   // Authority is never silently restored: it must be re-established.
-  return (after.new_oversubscription_authorized || report.valid) ? 1 : 0;
+  return before.new_oversubscription_authorized && !after.new_oversubscription_authorized && !report.valid ? 0
+                                                                                                           : 1;
 }

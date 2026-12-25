@@ -15,6 +15,23 @@ void stamp(Provenance& provenance, PublisherId publisher, IncarnationId incarnat
   provenance.evidence_id = EvidenceId(evidence_id);
 }
 
+// The digest the coordinator's runtime puts on a decision.
+Digest received_decision_digest(const Decision& decision) {
+  CanonicalHasher h;
+  h.add_string("oversub.decision.v1");
+  h.add_u64(decision.id.value());
+  h.add_digest(decision.evaluation.result_digest);
+  h.add_u32(static_cast<u32>(decision.raw_outcome));
+  h.add_u32(static_cast<u32>(decision.effective_outcome));
+  h.add_bool(decision.new_oversubscription_authorized);
+  h.add_u64(decision.authorized_increment_units);
+  h.add_bool(decision.fenced);
+  h.add_u64(decision.issued_tick);
+  h.add_u64(decision.incarnation.value());
+  h.add_u64(decision.epoch.value());
+  return h.digest();
+}
+
 }  // namespace
 
 Status WorkerClient::connect(const WorkerOptions& options) {
@@ -29,9 +46,10 @@ Status WorkerClient::connect(const WorkerOptions& options) {
   connection_.set_peer(options.address + ":" + std::to_string(options.port));
   publisher_ = options.publisher;
   incarnation_ = options.incarnation;
+  hello_ = HelloResponse{};
   sequence_ = 0;
   evidence_counter_ = 0;
-  sequence_valid_ = true;
+  sequence_valid_ = false;
 
   HelloRequest hello;
   hello.protocol_version = kProtocolVersion;
@@ -48,9 +66,11 @@ Status WorkerClient::connect(const WorkerOptions& options) {
   if (!status.ok()) return status;
   if (consume_remote_rejection(status)) return status;
   if (!decode_hello_response(response, hello_)) {
+    connection_.close();
     return Status::failure(StatusCode::CorruptData, ReasonCode::FrameMalformed, "HELLO_ACK is malformed");
   }
   if (hello_.protocol_version != kProtocolVersion) {
+    connection_.close();
     return Status::failure(StatusCode::Unsupported, ReasonCode::PublisherProtocolMismatch,
                            "coordinator protocol version mismatch");
   }
@@ -58,6 +78,7 @@ Status WorkerClient::connect(const WorkerOptions& options) {
   // evidence is never mistaken for a replay.
   sequence_ = hello_.last_sequence;
   evidence_counter_ = hello_.last_sequence;
+  sequence_valid_ = true;
   return Status::success();
 }
 
@@ -69,14 +90,23 @@ Status WorkerClient::exchange(u32 request_type, const std::vector<u8>& payload, 
   remote_rejected_ = false;
   remote_status_ = Status{};
   Status status = connection_.send_frame(request_type, payload);
-  if (!status.ok()) return status;
+  // A request above the frame bound was never sent; every other failure leaves the
+  // stream in an unknown position, so the connection is not used again.
+  if (!status.ok()) {
+    if (status.reason != ReasonCode::FrameTooLarge) connection_.close();
+    return status;
+  }
   u32 type = 0;
   std::vector<u8> received;
   status = connection_.recv_frame(type, received);
-  if (!status.ok()) return status;
+  if (!status.ok()) {
+    connection_.close();
+    return status;
+  }
   if (type == static_cast<u32>(MessageType::Reject)) {
+    connection_.close();   // the coordinator ends the connection after a REJECT
     Status remote;
-    if (!decode_status(received, remote)) {
+    if (!decode_status(received, remote) || remote.ok()) {
       return Status::failure(StatusCode::CorruptData, ReasonCode::FrameMalformed, "REJECT is malformed");
     }
     remote_rejected_ = true;
@@ -84,6 +114,7 @@ Status WorkerClient::exchange(u32 request_type, const std::vector<u8>& payload, 
     return Status::success();
   }
   if (type != expected_type) {
+    connection_.close();
     return Status::failure(StatusCode::Conflict, ReasonCode::ProtocolViolation,
                            "unexpected response type " + std::to_string(type));
   }
@@ -102,12 +133,15 @@ void WorkerClient::stamp_provenance(Provenance& provenance, u64 observed_tick) {
   ++sequence_;
   ++evidence_counter_;
   // An evidence id is an idempotency key for one publication. It is derived from
-  // the publisher incarnation and the sequence so that a restarted publisher can
-  // never collide with, or silently overwrite, evidence from a previous
-  // incarnation of the same publisher.
-  u64 evidence_id = 0;
-  if (!mul_checked(incarnation_.value(), 1000003ULL, evidence_id)) evidence_id = 0;
-  evidence_id = add_sat(evidence_id, evidence_counter_);
+  // the publisher, its incarnation, and the sequence so that neither a restarted
+  // publisher nor another publisher of the same domain can collide with, or
+  // silently overwrite, evidence that is not its own.
+  CanonicalHasher h;
+  h.add_string("oversub.evidence-id.v1");
+  h.add_u64(publisher_.value());
+  h.add_u64(incarnation_.value());
+  h.add_u64(evidence_counter_);
+  u64 evidence_id = h.fold64();
   if (evidence_id == 0) evidence_id = evidence_counter_;
   stamp(provenance, publisher_, incarnation_, epoch_override_.valid() ? epoch_override_ : hello_.epoch,
         sequence_, evidence_id, observed_tick);
@@ -211,9 +245,18 @@ Status WorkerClient::evaluate(OversubscriptionDomainId domain, u64 tick, Decisio
                            static_cast<u32>(MessageType::DecisionMessage), response);
   if (!status.ok()) return status;
   if (consume_remote_rejection(status)) return status;
-  if (!decode_decision(response, out)) {
+  Decision received;
+  if (!decode_decision(response, received)) {
+    connection_.close();
     return Status::failure(StatusCode::CorruptData, ReasonCode::FrameMalformed, "DECISION is malformed");
   }
+  if (evaluation_result_digest(received.evaluation) != received.evaluation.result_digest ||
+      received_decision_digest(received) != received.decision_digest) {
+    connection_.close();
+    return Status::failure(StatusCode::IntegrityFailure, ReasonCode::ProtocolViolation,
+                           "DECISION does not match its digest");
+  }
+  out = std::move(received);
   return Status::success();
 }
 

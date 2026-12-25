@@ -82,7 +82,7 @@ class ByteReader {
 
   bool boolean(bool& out) {
     oversub::u8 value = 0;
-    if (!u8(value)) return false;
+    if (!u8(value) || value > 1) return false;   // the writer knows only 0 and 1
     out = value != 0;
     return true;
   }

@@ -117,7 +117,7 @@ struct DomainAccounting {
   u64 guaranteed_admitted{0};
   u64 contingent_free{0};
   u64 committed_total{0};
-  u64 overage{0};
+  u64 overage{0};                     // commitment beyond the ceiling less the emergency reserve
   u64 protected_headroom{0};
   u64 used_ppm_of_ceiling{0};
 
@@ -192,7 +192,7 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy,
 Digest finalize_evaluation_result(EvaluationResult& result);
 
 // Canonical digest of an evaluation result (outcome, reason, accounting,
-// intents). Deterministic across processes and restarts.
+// intents, authority vector). Deterministic across processes and restarts.
 Digest evaluation_result_digest(const EvaluationResult& result);
 
 // Human-readable, bounded explanation.

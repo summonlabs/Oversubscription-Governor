@@ -1,6 +1,7 @@
 #include "oversub/engine.hpp"
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,9 +48,18 @@ void note(EvaluationResult& r, const PolicyLimits& limits, std::string text) {
   r.notes.push_back(std::move(text));
 }
 
-bool digest_of_snapshot_payload(const Digest& stored, const Digest& computed, Digest& out) {
-  out = stored.is_zero() ? computed : stored;
-  return true;
+// Evidence digests do not depend on the order of the records, so the decision
+// must not either: records are always examined in the order of their identity.
+template <typename Record, typename Id>
+std::vector<const Record*> in_identity_order(const std::vector<Record>& records, Id Record::*identity) {
+  std::vector<const Record*> ordered;
+  ordered.reserve(records.size());
+  for (const Record& record : records) ordered.push_back(&record);
+  const auto before = [identity](const Record* a, const Record* b) { return a->*identity < b->*identity; };
+  if (!std::is_sorted(ordered.begin(), ordered.end(), before)) {
+    std::stable_sort(ordered.begin(), ordered.end(), before);
+  }
+  return ordered;
 }
 
 }  // namespace
@@ -300,7 +310,17 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
         return reject(Outcome::ConflictingInput, ReasonCode::ResourcePoolMismatch,
                       "member resource " + member.to_string() + " is reported in a different pool");
       }
-      if (rc.health == ResourceHealth::Unknown) {
+      if (rc.usable_capacity > rc.physical_capacity) {
+        return reject(Outcome::ConflictingInput, ReasonCode::ResourceUsableExceedsPhysical,
+                      "member resource " + member.to_string() + " reports more usable than physical capacity");
+      }
+      if (rc.degraded_capacity_ppm > kPpmScale) {
+        return reject(Outcome::ConflictingInput, ReasonCode::ResourceCapacityInvalid,
+                      "member resource " + member.to_string() + " reports a degraded scale above 100 percent");
+      }
+      // A health value this runtime does not define is unknown health.
+      if (rc.health != ResourceHealth::Healthy && rc.health != ResourceHealth::Degraded &&
+          rc.health != ResourceHealth::Failed) {
         return reject(Outcome::Unknown, ReasonCode::ResourceHealthUnknown,
                       "member resource " + member.to_string() + " has unknown health");
       }
@@ -346,7 +366,8 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
   {
     std::unordered_set<u64> reservation_ids;
     reservation_ids.reserve(res.guarantees.size() * 2 + 1);
-    for (const auto& g : res.guarantees) {
+    for (const Guarantee* const entry : in_identity_order(res.guarantees, &Guarantee::reservation)) {
+      const Guarantee& g = *entry;
       if (!reservation_ids.insert(g.reservation.value()).second) {
         return reject(Outcome::ConflictingInput, ReasonCode::GuaranteeDuplicate,
                       "reservation snapshot repeats reservation " + g.reservation.to_string());
@@ -392,14 +413,15 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
   }
 
   // ---------------------------------------------------------------- demand --
-  std::unordered_map<u64, u64> contingent_by_class;
+  std::map<u64, u64> contingent_by_class;
   std::unordered_map<u64, std::unordered_map<u64, u64>> admitted_by_class;
   u64 class_ineligible_amount = 0;
-  u64 class_ineligible_class = 0;
+  std::map<u64, u64> ineligible_by_class;
   {
     std::unordered_set<u64> admission_ids;
     admission_ids.reserve(adm.records.size() * 2 + 1);
-    for (const auto& rec : adm.records) {
+    for (const DemandRecord* const entry : in_identity_order(adm.records, &DemandRecord::admission)) {
+      const DemandRecord& rec = *entry;
       if (!admission_ids.insert(rec.admission.value()).second) {
         return reject(Outcome::ConflictingInput, ReasonCode::AdmissionDuplicate,
                       "admission snapshot repeats admission " + rec.admission.to_string());
@@ -435,9 +457,12 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
         case DemandKind::Contingent:
         case DemandKind::Burst: {
           if (!cls->oversubscription_eligible) {
-            class_ineligible_amount = sat_add(class_ineligible_amount,
-                                              sat_add(rec.committed_capacity, rec.pending_capacity));
-            class_ineligible_class = rec.service_class.value();
+            const u64 held = sat_add(rec.committed_capacity, rec.pending_capacity);
+            class_ineligible_amount = sat_add(class_ineligible_amount, held);
+            if (held > 0) {
+              u64& per_class = ineligible_by_class[rec.service_class.value()];
+              per_class = sat_add(per_class, held);
+            }
             break;
           }
           if (!add_checked(ra.contingent_committed, rec.committed_capacity, ra.contingent_committed)) {
@@ -467,6 +492,7 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
           break;
         }
         case DemandKind::Unknown:
+        default:
           return reject(Outcome::ConflictingInput, ReasonCode::AdmissionKindConflict,
                         "admission " + rec.admission.to_string() + " has no kind");
       }
@@ -498,7 +524,7 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     if (!add_checked(acc.effective_usable_capacity, ra.effective_usable, acc.effective_usable_capacity)) {
       closed = false;
     }
-    if (!add_checked(ra.committed, ra.guarantees, ra.contingent_committed)) closed = false;
+    if (!add_checked(ra.guarantees, ra.contingent_committed, ra.committed)) closed = false;
   }
   if (acc.physical_capacity > limits.max_capacity_units || acc.usable_capacity > limits.max_capacity_units) {
     return reject(Outcome::ConflictingInput, ReasonCode::ResourceCapacityInvalid,
@@ -537,13 +563,15 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     candidates.push_back({ratio_constraint, ratio_ceiling});
   }
   const RiskBudgetPolicy& risk = policy.risk_budget;
+  bool risk_bounded = false;
   u64 risk_ceiling = 0;
   if (risk.has_absolute) {
     u64 value = 0;
     if (!add_checked(acc.effective_usable_capacity, risk.max_exposure_units, value)) {
       closed = false;
     } else {
-      if (risk_ceiling == 0 || value < risk_ceiling) risk_ceiling = value;
+      if (!risk_bounded || value < risk_ceiling) risk_ceiling = value;
+      risk_bounded = true;
       candidates.push_back({Constraint::RiskBudgetExposureAbsolute, value});
     }
   }
@@ -552,7 +580,8 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     if (!mul_div_floor(acc.effective_usable_capacity, kPpmScale + risk.max_exposure_ppm, kPpmScale, value)) {
       closed = false;
     } else {
-      if (risk_ceiling == 0 || value < risk_ceiling) risk_ceiling = value;
+      if (!risk_bounded || value < risk_ceiling) risk_ceiling = value;
+      risk_bounded = true;
       candidates.push_back({Constraint::RiskBudgetExposurePpm, value});
     }
   }
@@ -570,7 +599,7 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     ceiling = 0;
   }
   acc.ceiling_total = ceiling;
-  acc.risk_budget_ceiling = risk_ceiling != 0 ? risk_ceiling : ceiling;
+  acc.risk_budget_ceiling = risk_bounded ? risk_ceiling : ceiling;
   acc.binding_constraint = binding;
 
   u64 protected_required = 0;
@@ -586,7 +615,10 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     acc.contingent_ceiling = 0;
   }
   if (!add_checked(acc.guarantees_total, acc.contingent_committed, acc.committed_total)) closed = false;
-  acc.overage = acc.committed_total > ceiling ? acc.committed_total - ceiling : 0;
+  // The emergency reserve is withheld from every commitment, so commitments that
+  // reach into it are beyond the legal boundary.
+  const u64 commitment_ceiling = ceiling > acc.emergency_reserve ? ceiling - acc.emergency_reserve : 0;
+  acc.overage = acc.committed_total > commitment_ceiling ? acc.committed_total - commitment_ceiling : 0;
   acc.contingent_free = acc.contingent_ceiling > acc.contingent_committed
                             ? acc.contingent_ceiling - acc.contingent_committed
                             : 0;
@@ -599,7 +631,7 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
   acc.risk_exposure_remaining = acc.risk_budget_ceiling > acc.committed_total
                                     ? acc.risk_budget_ceiling - acc.committed_total
                                     : 0;
-  acc.risk_budget_exceeded = risk_ceiling != 0 && acc.committed_total > risk_ceiling;
+  acc.risk_budget_exceeded = risk_bounded && acc.committed_total > risk_ceiling;
   acc.used_ppm_of_ceiling = acc.contingent_ceiling == 0
                                 ? (acc.contingent_committed == 0 ? 0 : kPpmScale)
                                 : mul_div_floor_sat(acc.contingent_committed, kPpmScale,
@@ -609,6 +641,9 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
   // per-resource view: where deliberate oversubscription may occur.
   const std::size_t breakdown = limits.max_resource_breakdown;
   bool truncated = false;
+  u64 resource_free_total = 0;
+  u64 resource_overage = 0;
+  u64 resource_overage_id = 0;
   for (std::size_t i = 0; i < resources.size(); ++i) {
     ResourceAccum& ra = resources[i];
     u64 resource_ceiling = 0;
@@ -620,6 +655,11 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     ra.contingent_free =
         ra.contingent_ceiling > ra.contingent_committed ? ra.contingent_ceiling - ra.contingent_committed : 0;
     ra.overage = ra.committed > resource_ceiling ? ra.committed - resource_ceiling : 0;
+    resource_free_total = sat_add(resource_free_total, ra.contingent_free);
+    if (ra.overage > 0 && resource_overage == 0) {
+      resource_overage = ra.overage;
+      resource_overage_id = ra.capacity->resource.value();
+    }
     ra.protected_headroom = ra.effective_usable > ra.guarantees ? ra.effective_usable - ra.guarantees : 0;
     if (i < breakdown) {
       ResourceAccounting out;
@@ -637,12 +677,17 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
       out.contingent_free = ra.contingent_free;
       out.overage = ra.overage;
       out.protected_headroom = ra.protected_headroom;
-      out.binding_constraint = ra.overage > 0 ? binding : Constraint::None;
+      // Only the ratio bounds a single resource; the risk budget bounds the domain.
+      if (ra.overage > 0) {
+        out.binding_constraint = ra.effective_usable == 0 ? Constraint::NoCapacity : ratio_constraint;
+      }
       r.resources.push_back(out);
     } else {
       truncated = true;
     }
   }
+  // Rounding every resource down can leave less room than the domain total shows.
+  acc.contingent_free = std::min(acc.contingent_free, resource_free_total);
   if (truncated) {
     note(r, limits, "resource breakdown truncated at the policy limit; domain totals are complete");
   }
@@ -676,12 +721,13 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     r.fence_required = (outcome == Outcome::EmergencyReduction || outcome == Outcome::PolicyRejected ||
                         outcome == Outcome::ConflictingInput);
 
-    if (acc.overage > 0) {
+    const u64 reducible = std::min(acc.overage, acc.contingent_committed);
+    if (reducible > 0) {
       CorrectiveIntent reduce =
           base_intent(domain, CorrectiveKind::ReduceContingentAdmissionBudget, CorrectiveTarget::Domain,
                       ReasonCode::AdmissionExceedsContingentCeiling,
                       "reduce the contingent admission budget by the overage");
-      reduce.amount_units = acc.overage;
+      reduce.amount_units = reducible;
       add_intent(r, limits, std::move(reduce));
     }
     if (unmapped_guaranteed > 0) {
@@ -689,28 +735,34 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
                                         ReasonCode::AdmissionKindConflict,
                                         "guaranteed-class admissions exceed their reservations"));
     }
-    if (class_ineligible_amount > 0) {
+    for (const auto& per_class : ineligible_by_class) {
       CorrectiveIntent intent =
           base_intent(domain, CorrectiveKind::FenceOversubscribedAdmission, CorrectiveTarget::ServiceClass,
                       ReasonCode::PolicyServiceClassIneligibleDemand,
                       "service class is not eligible for deliberate oversubscription");
-      intent.service_class = ServiceClassId(class_ineligible_class);
-      intent.amount_units = class_ineligible_amount;
+      intent.service_class = ServiceClassId(per_class.first);
+      intent.amount_units = per_class.second;
       add_intent(r, limits, std::move(intent));
     }
-    if (resource_guarantee_violation > 0 || acc.guarantees_total > acc.effective_usable_capacity) {
-      const u64 shortfall = acc.guarantees_total > acc.effective_usable_capacity
-                                ? acc.guarantees_total - acc.effective_usable_capacity
-                                : resource_guarantee_violation;
+    // The capacity that is missing is what satisfies every single resource and the
+    // whole protected floor, not the guarantees alone.
+    const u64 floor_shortfall = acc.floor_required > acc.effective_usable_capacity
+                                    ? acc.floor_required - acc.effective_usable_capacity
+                                    : 0;
+    const u64 shortfall = std::max(resource_guarantee_violation, floor_shortfall);
+    if (shortfall > 0) {
+      const ReasonCode shortfall_reason =
+          resource_guarantee_violation > 0 || acc.protected_required > acc.effective_usable_capacity
+              ? ReasonCode::GuaranteeSumExceedsUsable
+              : ReasonCode::GuaranteeFloorExceedsCeiling;
       CorrectiveIntent headroom =
           base_intent(domain, CorrectiveKind::IncreaseProtectedHeadroom, CorrectiveTarget::Domain,
-                      ReasonCode::GuaranteeSumExceedsUsable,
-                      "restore capacity so that protected guarantees are covered again");
+                      shortfall_reason, "restore capacity so that protected obligations are covered again");
       headroom.amount_units = shortfall;
       add_intent(r, limits, std::move(headroom));
       CorrectiveIntent recall =
           base_intent(domain, CorrectiveKind::RequestBorrowedCapacityRecall, CorrectiveTarget::Domain,
-                      ReasonCode::GuaranteeSumExceedsUsable,
+                      shortfall_reason,
                       "request recall of capacity lent to other domains; the governor does not know where it "
                       "was lent, so this intent is a bounded request to the owning capacity system");
       recall.amount_units = shortfall;
@@ -745,8 +797,26 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
                  base_intent(domain, CorrectiveKind::FenceOversubscribedAdmission, CorrectiveTarget::Domain, reason,
                              "policy does not authorize the current oversubscription state"));
     }
+    if (outcome == Outcome::ReductionRequired || outcome == Outcome::EmergencyReduction) {
+      for (const ResourceAccum& ra : resources) {
+        const u64 amount = std::min(ra.overage, ra.contingent_committed);
+        if (amount == 0) continue;
+        CorrectiveIntent intent = base_intent(
+            domain, CorrectiveKind::ReduceContingentAdmissionBudget, CorrectiveTarget::Resource,
+            ReasonCode::AdmissionExceedsContingentCeiling,
+            "bring this resource below its own ceiling; the amount counts toward the domain reduction");
+        intent.resource = ra.capacity->resource;
+        intent.amount_units = amount;
+        add_intent(r, limits, std::move(intent));
+      }
+    }
     finalize_evaluation_result(r);
     return r;
+  };
+  // Without any capacity the missing capacity is what binds; otherwise it is the
+  // obligation that decides the outcome.
+  auto name_constraint = [&](Constraint constraint) {
+    if (acc.effective_usable_capacity != 0) acc.binding_constraint = constraint;
   };
 
   if (unmapped_guaranteed > 0) {
@@ -755,24 +825,29 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
                       std::to_string(unmapped_guaranteed) + " units");
   }
   if (class_ineligible_amount > 0) {
+    name_constraint(Constraint::ServiceClassExclusion);
     return finish(Outcome::PolicyRejected, ReasonCode::PolicyServiceClassIneligibleDemand,
                   "an ineligible service class holds " + std::to_string(class_ineligible_amount) +
                       " units of oversubscribed demand");
   }
   if (resource_guarantee_violation > 0) {
+    name_constraint(Constraint::GuaranteeProtectionFloor);
     return finish(Outcome::EmergencyReduction, ReasonCode::GuaranteeSumExceedsUsable,
                   "guarantees on resource " + std::to_string(resource_guarantee_violation_id) +
                       " exceed that resource's effective usable capacity");
   }
   if (acc.guarantees_total > acc.effective_usable_capacity) {
+    name_constraint(Constraint::GuaranteeProtectionFloor);
     return finish(Outcome::EmergencyReduction, ReasonCode::GuaranteeSumExceedsUsable,
                   "guaranteed obligations exceed effective usable capacity");
   }
   if (acc.protected_required > acc.effective_usable_capacity) {
+    name_constraint(Constraint::EmergencyReserve);
     return finish(Outcome::EmergencyReduction, ReasonCode::GuaranteeSumExceedsUsable,
                   "protected obligations (guarantees plus emergency reserve) exceed effective usable capacity");
   }
   if (acc.floor_required > acc.effective_usable_capacity) {
+    name_constraint(Constraint::MinimumProtectedHeadroom);
     return finish(Outcome::PolicyRejected, ReasonCode::GuaranteeFloorExceedsCeiling,
                   "the policy minimum protected headroom cannot be satisfied by usable capacity");
   }
@@ -802,10 +877,18 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
     return finish(Outcome::ReductionRequired, ReasonCode::AdmissionExceedsContingentCeiling,
                   "oversubscription exceeds the legal ceiling by " + std::to_string(acc.overage) + " units");
   }
+  if (resource_overage > 0) {
+    name_constraint(ratio_constraint);
+    return finish(Outcome::ReductionRequired, ReasonCode::AdmissionExceedsContingentCeiling,
+                  "commitments on resource " + std::to_string(resource_overage_id) +
+                      " exceed that resource's legal ceiling by " + std::to_string(resource_overage) + " units");
+  }
   if (domain.burst_pool_enabled && acc.burst_committed > domain.burst_pool_cap_units) {
+    name_constraint(Constraint::BurstPoolCap);
     return finish(Outcome::ReductionRequired, ReasonCode::BurstPoolExceeded,
                   "burst pool commitment exceeds the configured burst pool cap");
   }
+  bool share_exceeded = false;
   for (const auto& per_class : contingent_by_class) {
     const ServiceClassRef* cls = index.service_class(ServiceClassId(per_class.first));
     if (cls == nullptr || !cls->has_contingent_share_cap) continue;
@@ -820,9 +903,13 @@ EvaluationResult evaluate_domain(const OversubscriptionPolicy& policy, const Pol
       intent.service_class = ServiceClassId(per_class.first);
       intent.amount_units = per_class.second - allowed;
       add_intent(r, limits, std::move(intent));
-      return finish(Outcome::ReductionRequired, ReasonCode::ServiceClassShareExceeded,
-                    "a service class exceeds its contingent share of the ceiling");
+      share_exceeded = true;
     }
+  }
+  if (share_exceeded) {
+    name_constraint(Constraint::ServiceClassExclusion);
+    return finish(Outcome::ReductionRequired, ReasonCode::ServiceClassShareExceeded,
+                  "a service class exceeds its contingent share of the ceiling");
   }
   if (acc.contingent_free == 0) {
     return finish(Outcome::AtLimit, ReasonCode::None, "the domain is exactly at its legal ceiling");
@@ -883,23 +970,34 @@ Digest evaluation_result_digest(const EvaluationResult& result) {
   h.add_u32(a.degraded_resources);
   h.add_u32(a.failed_resources);
   h.add_u32(static_cast<u32>(a.binding_constraint));
+  h.add_bool(a.approaching_limit);
   h.add_bool(a.arithmetic_closed);
   h.add_u64(result.resources.size());
   for (const auto& res : result.resources) {
     h.add_u64(res.resource.value());
+    h.add_u64(res.pool.value());
     h.add_u32(static_cast<u32>(res.health));
+    h.add_u64(res.physical_capacity);
+    h.add_u64(res.usable_capacity);
     h.add_u64(res.effective_usable_capacity);
     h.add_u64(res.guarantees);
     h.add_u64(res.contingent_committed);
+    h.add_u64(res.contingent_pending);
     h.add_u64(res.ceiling);
     h.add_u64(res.contingent_ceiling);
     h.add_u64(res.contingent_free);
     h.add_u64(res.overage);
+    h.add_u64(res.protected_headroom);
+    h.add_u32(static_cast<u32>(res.binding_constraint));
   }
   h.add_u64(result.intents.size());
   for (const auto& intent : result.intents) {
     h.add_u32(static_cast<u32>(intent.kind));
     h.add_u32(static_cast<u32>(intent.target));
+    h.add_u64(intent.domain.value());
+    h.add_u64(intent.resource.value());
+    h.add_u64(intent.pool.value());
+    h.add_u64(intent.service_class.value());
     h.add_u64(intent.amount_units);
     h.add_u32(static_cast<u32>(intent.reason));
   }
@@ -907,15 +1005,30 @@ Digest evaluation_result_digest(const EvaluationResult& result) {
   h.add_bool(result.new_oversubscription_authorized);
   h.add_u64(result.authorized_increment_units);
   h.add_bool(result.fence_required);
-  h.add_digest(result.authority.input_digest);
+  const AuthorityVector& v = result.authority;
+  h.add_u64(v.domain.value());
+  h.add_u64(v.domain_generation.value());
+  h.add_u64(v.policy.value());
+  h.add_u64(v.policy_generation.value());
+  h.add_u64(v.capacity_generation.value());
+  h.add_u64(v.reservation_generation.value());
+  h.add_u64(v.admission_generation.value());
+  h.add_u64(v.risk_budget.value());
+  h.add_u64(v.risk_budget_generation.value());
+  h.add_u64(v.epoch.value());
+  h.add_u64(v.resource_set_fold);
+  h.add_digest(v.input_digest);
   return h.digest();
 }
 
 std::string explain_evaluation(const OversubscriptionPolicy& policy, const EvaluationResult& result,
                                const ExplainOptions& options) {
   const DomainAccounting& a = result.accounting;
-  const u32 max_lines = std::min<u32>(options.max_lines == 0 ? 1 : options.max_lines, kHardMaxExplanationLines);
-  const u32 max_bytes = std::min<u32>(options.max_bytes == 0 ? 1 : options.max_bytes, kHardMaxExplanationBytes);
+  // The caller may ask for less than the policy allows, never for more.
+  const u32 line_limit = std::min<u32>(policy.limits.max_explanation_lines, kHardMaxExplanationLines);
+  const u32 byte_limit = std::min<u32>(policy.limits.max_explanation_bytes, kHardMaxExplanationBytes);
+  const u32 max_lines = std::max<u32>(std::min<u32>(options.max_lines, line_limit), 1);
+  const u32 max_bytes = std::max<u32>(std::min<u32>(options.max_bytes, byte_limit), 1);
   std::string out;
   u32 line_count = 0;
   // Bounded and linear: the line counter and byte budget are tracked as the

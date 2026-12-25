@@ -8,7 +8,8 @@
 //
 // Threading: a single state mutex protects all runtime state, and a separate
 // queue mutex protects the pending-job queue. The two are never held at the same
-// time, and no user code is invoked while either is held.
+// time, and no user code is invoked while either is held. Opening and closing are
+// serialized by a third mutex that no evaluation takes.
 #ifndef OVERSUB_GOVERNOR_HPP
 #define OVERSUB_GOVERNOR_HPP
 
@@ -98,16 +99,20 @@ class EvaluationJob {
  public:
   bool ready() const;
   bool cancelled() const;
+  // True when the work will never produce a decision. False once the decision is
+  // being committed: it is too late to cancel then.
   bool cancel();
   Status get(Decision& out);
 
  private:
   friend class Governor;
   void finish(const Status& status, const Decision& decision);
+  bool begin_commit();   // false when the job was cancelled before
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   bool done_{false};
   bool cancel_requested_{false};
+  bool committed_{false};
   std::atomic<bool> cancel_flag_{false};
   Status status_{};
   Decision decision_{};
@@ -127,7 +132,10 @@ class Governor {
 
   // Stops accepting work, drains in-flight work, persists, and closes the store.
   Status close();
-  bool is_open() const { return open_; }
+  bool is_open() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return open_;
+  }
 
   // ------------------------------------------------------------ configuration
   Status install_policy(const OversubscriptionPolicy& policy, u64 tick);
@@ -144,6 +152,8 @@ class Governor {
   u64 tick() const;
 
   // ---------------------------------------------------------------- publishers
+  // Registering again lifts the fence of an epoch advance. A fence raised by
+  // fence_publisher() is lifted by adopt_incarnation() only.
   Status register_publisher(PublisherId publisher, IncarnationId incarnation, FabricEpoch epoch, u64 tick);
   Status adopt_incarnation(PublisherId publisher, IncarnationId incarnation, FabricEpoch epoch, u64 tick);
   Status fence_publisher(PublisherId publisher, ReasonCode reason);
@@ -174,8 +184,18 @@ class Governor {
   Status shutdown();
 
  private:
+  // An evidence id that was accepted earlier in this epoch.
+  struct AcceptedEvidence {
+    PublisherId publisher;
+    IncarnationId incarnation;
+    EvidenceId evidence_id;
+    Digest payload_digest;
+    u64 generation{0};
+  };
+
   struct EvidenceSlot {
     EvidenceSlotState state;
+    std::deque<AcceptedEvidence> accepted;   // bounded, the oldest is forgotten first
     std::shared_ptr<const CapacitySnapshot> capacity;
     std::shared_ptr<const ReservationSnapshot> reservations;
     std::shared_ptr<const AdmissionSnapshot> admissions;
@@ -192,12 +212,29 @@ class Governor {
   // that is not durable.
   struct IngestRollback {
     bool has_slot{false};
-    EvidenceSlotState slot;
+    EvidenceSlot slot;
     bool has_registration{false};
     PublisherId publisher;
     u64 sequence{0};
   };
 
+  // What a configuration or publisher operation may change before its save. A
+  // failed save takes all of it back, so a refused operation is neither in force
+  // nor written by a later save, and repeating it is not mistaken for a replay.
+  struct Checkpoint {
+    OversubscriptionPolicy policy;
+    PolicyGeneration policy_generation;
+    Digest policy_digest;
+    FabricEpoch epoch;
+    std::vector<PublisherRegistration> publishers;
+    std::vector<DomainRuntimeState> domains;
+    std::vector<EvidenceSlot> slots;
+    LogicalClock clock;
+  };
+
+  Checkpoint checkpoint_locked() const;
+  Status save_or_restore_locked(Checkpoint before);
+  Status shutdown_serialized();
   Status initialize_locked(const GovernorOptions& options, OversubscriptionPolicy initial_policy);
   EvidenceSlot* find_slot(OversubscriptionDomainId domain, EvidenceKind kind);
   EvidenceSlot& ensure_slot(OversubscriptionDomainId domain, EvidenceKind kind);
@@ -209,13 +246,15 @@ class Governor {
   IngestRollback capture_rollback_locked(OversubscriptionDomainId domain, EvidenceKind kind, PublisherId publisher);
   void restore_rollback_locked(const IngestRollback& rollback, OversubscriptionDomainId domain,
                                EvidenceKind kind);
+  static void remember_accepted(EvidenceSlot& slot);
   Status append_journal_locked(const AuditRecord& record);
   Status persist_state_locked(bool force);
   Status compact_journal_locked();
-  Status evaluate_locked(const EvaluationRequest& request, Decision& out, const std::atomic<bool>* cancel);
+  Status evaluate_locked(const EvaluationRequest& request, Decision& out, EvaluationJob* job);
   void worker_loop();
   DomainRuntimeState* find_domain_state_locked(OversubscriptionDomainId domain);
 
+  std::mutex lifecycle_mutex_;   // serializes open, shutdown and close; taken first
   GovernorOptions options_;
   mutable std::mutex mutex_;   // protects every field below
   bool open_{false};
@@ -225,6 +264,7 @@ class Governor {
   PolicyIndex index_;
   std::vector<EvidenceSlot> slots_;
   std::map<std::pair<u64, u32>, std::size_t> slot_index_;
+  std::map<u64, AuthorityVector> issued_authority_;   // of the last decision of each domain
   LogicalClock clock_;
   GovernorStats stats_;
   u64 decisions_since_save_{0};

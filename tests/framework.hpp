@@ -43,9 +43,12 @@ inline int run_all(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::string filter;
   if (argc > 1) filter = argv[1];
+  // The full name of a test selects that test alone.
+  bool exact = false;
+  for (const auto& t : registry()) exact = exact || t.name == filter;
   int ran = 0;
   for (auto& t : registry()) {
-    if (!filter.empty() && t.name.find(filter) == std::string::npos) continue;
+    if (exact ? t.name != filter : t.name.find(filter) == std::string::npos) continue;
     current() = t.name.c_str();
     std::printf("[ RUN ] %s\n", t.name.c_str());
     std::fflush(stdout);

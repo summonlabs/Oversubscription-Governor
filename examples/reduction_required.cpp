@@ -34,5 +34,8 @@ int main() {
                 static_cast<unsigned long long>(record.amount_units), to_string(record.reason));
   }
   // Corrective intent is produced, but the governor itself performs nothing.
-  return decision.new_oversubscription_authorized ? 1 : 0;
+  return !decision.new_oversubscription_authorized && decision.evaluation.accounting.overage > 0 &&
+                 dispatched.ok() && !sink.records().empty()
+             ? 0
+             : 1;
 }

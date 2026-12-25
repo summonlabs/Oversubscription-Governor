@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "oversub/governor.hpp"
@@ -19,6 +21,32 @@
 namespace {
 
 using namespace oversub;
+
+// A directory of its own for one run, removed at the end. Two runs at the same
+// time never share one.
+class ScratchDirectory {
+ public:
+  explicit ScratchDirectory(const std::string& tag) {
+    std::random_device random;
+    for (int attempt = 0; attempt < 64 && path_.empty(); ++attempt) {
+      const std::filesystem::path candidate =
+          std::filesystem::temp_directory_path() /
+          (tag + "-" + std::to_string(random()) + "-" + std::to_string(random()));
+      std::error_code ec;
+      if (std::filesystem::create_directory(candidate, ec) && !ec) path_ = candidate.string();
+    }
+  }
+  ~ScratchDirectory() {
+    std::error_code ec;
+    if (!path_.empty()) std::filesystem::remove_all(path_, ec);
+  }
+  ScratchDirectory(const ScratchDirectory&) = delete;
+  ScratchDirectory& operator=(const ScratchDirectory&) = delete;
+  const std::string& path() const { return path_; }   // empty when none could be created
+
+ private:
+  std::string path_;
+};
 
 struct Case {
   u32 domains{1};
@@ -63,7 +91,7 @@ void classify(const Outcome outcome, Result& result) {
   }
 }
 
-Result run_case(const Case& configuration, const std::string& state_directory, bool durable_writes) {
+Result run_case(const Case& configuration, bool durable_writes) {
   Result result;
   result.configuration = configuration;
   SynthConfig config;
@@ -131,17 +159,16 @@ Result run_case(const Case& configuration, const std::string& state_directory, b
       ++result.evaluations;
     }
     result.engine_millis = millis_since(start);
-    if (accumulator == 0x5A5A5A5A5A5A5A5AULL) std::fprintf(stderr, "");
+    if (accumulator == 0x5A5A5A5A5A5A5A5AULL) std::fputs("", stderr);
 
   }
 
   // Governor path: durable ingestion plus authoritative decisions.
   {
-    std::error_code ec;
-    std::filesystem::remove_all(state_directory, ec);
+    const ScratchDirectory state_directory("oversub-bench-state");
     Governor governor;
     GovernorOptions options;
-    options.state_directory = state_directory;
+    options.state_directory = state_directory.path();
     options.sync_writes = durable_writes;
     status = governor.open(options, population.policy);
     if (!status.ok()) {
@@ -201,11 +228,12 @@ Result run_case(const Case& configuration, const std::string& state_directory, b
       ++result.decisions;
     }
     result.governor_millis = millis_since(start);
-    (void)governor.close();
-    std::filesystem::remove_all(state_directory, ec);
+    const Status closed = governor.close();
+    if (!closed.ok() && result.decision_error.empty()) result.decision_error = closed.to_string();
   }
   result.ok = result.evaluations == configuration.evaluations &&
-              result.decisions == configuration.evaluations;
+              result.decisions == configuration.evaluations && result.engine_unknown == 0 &&
+              result.decision_error.empty();
   return result;
 }
 
@@ -252,13 +280,12 @@ int main(int argc, char** argv) {
   double total_governor_decisions = 0;
   double total_governor_millis = 0;
   u64 within = 0;
+  u64 at_limit = 0;
   u64 reduce = 0;
   u64 denied = 0;
   std::string last_error;
   for (const Case& configuration : cases) {
-    const std::string directory =
-        (std::filesystem::temp_directory_path() / "oversub-bench-state").string();
-    const Result result = run_case(configuration, directory, durable);
+    const Result result = run_case(configuration, durable);
     if (!result.ok) all_ok = false;
     const double engine_rate = result.engine_millis > 0 ? result.evaluations / (result.engine_millis / 1000.0) : 0;
     const double governor_rate =
@@ -280,15 +307,16 @@ int main(int argc, char** argv) {
     total_governor_decisions += static_cast<double>(result.decisions);
     total_governor_millis += result.governor_millis;
     within += result.within_policy;
+    at_limit += result.at_limit;
     reduce += result.reduction + result.emergency;
     denied += result.denied;
   }
   std::printf("\ncompleted: engine_evaluations=%llu governor_decisions=%llu\n",
               static_cast<unsigned long long>(total_engine_evaluations),
               static_cast<unsigned long long>(total_governor_decisions));
-  std::printf("outcomes: within_policy=%llu reductions=%llu denied_or_unknown=%llu\n",
-              static_cast<unsigned long long>(within), static_cast<unsigned long long>(reduce),
-              static_cast<unsigned long long>(denied));
+  std::printf("outcomes: within_policy=%llu at_limit=%llu reductions=%llu denied_or_unknown=%llu\n",
+              static_cast<unsigned long long>(within), static_cast<unsigned long long>(at_limit),
+              static_cast<unsigned long long>(reduce), static_cast<unsigned long long>(denied));
   if (total_engine_millis > 0) {
     std::printf("aggregate: engine=%.0f evaluations/s governor=%.0f decisions/s\n",
                 total_engine_evaluations / (total_engine_millis / 1000.0),
@@ -296,5 +324,9 @@ int main(int argc, char** argv) {
   }
   std::printf("result: %s\n", all_ok ? "COMPLETED" : "INCOMPLETE");
   if (!last_error.empty()) std::fprintf(stderr, "first failure: %s\n", last_error.c_str());
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fprintf(stderr, "the results could not be written\n");
+    return 1;
+  }
   return all_ok ? 0 : 1;
 }

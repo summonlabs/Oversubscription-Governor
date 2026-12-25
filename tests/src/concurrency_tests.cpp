@@ -3,6 +3,7 @@
 // These tests contain no timeouts: every wait is a predicate wait that must be
 // satisfied by the runtime. A hang is a defect, not a slow test.
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,7 +32,7 @@ TEST(concurrency_parallel_evaluations_are_serialized_correctly) {
   std::vector<std::thread> threads;
   threads.reserve(kThreads);
   for (int t = 0; t < kThreads; ++t) {
-    threads.emplace_back([&, t] {
+    threads.emplace_back([&] {
       for (int i = 0; i < kPerThread; ++i) {
         EvaluationRequest request;
         request.domain = OversubscriptionDomainId(1);
@@ -199,6 +200,8 @@ TEST(concurrency_policy_install_racing_evaluations_never_grants_stale_authority)
     // The publisher's sequence and evidence ids keep advancing between rounds.
     scenario.sequence = changed.sequence;
   }
+  // Under load the evaluator may not have run yet: let it decide at least once.
+  while (install_error.empty() && grants.load() + denials.load() == 0) std::this_thread::yield();
   stop.store(true);
   evaluator.join();
   CHECK_EQ(install_error, std::string());
@@ -356,6 +359,8 @@ TEST(concurrency_public_api_surface_is_free_of_lock_reentry) {
       }
       if (!fixture.governor().save().ok()) errors.fetch_add(1);
       if (!fixture.governor().advance_tick(1).ok()) errors.fetch_add(1);
+      // The state lock knows no turns: without a gap the writer may wait for minutes.
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   });
   std::thread writer([&] {

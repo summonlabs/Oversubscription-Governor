@@ -8,9 +8,11 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #if defined(MSG_NOSIGNAL)
 #define OVERSUB_SEND_FLAGS MSG_NOSIGNAL
@@ -30,6 +32,14 @@ Status last_socket_error(ReasonCode reason, const char* what) {
   return Status::failure(StatusCode::IoError, reason,
                          std::string(what) + " failed with socket error " + std::to_string(::WSAGetLastError()));
 }
+
+bool interrupted_call() { return false; }
+
+// A child process must not hold a copy of this socket: the port would stay taken
+// and the peer would never see the connection end.
+void keep_from_children(native_socket socket) {
+  (void)::SetHandleInformation(reinterpret_cast<HANDLE>(socket), HANDLE_FLAG_INHERIT, 0);
+}
 #else
 using native_socket = int;
 constexpr native_socket kInvalidSocket = -1;
@@ -37,6 +47,13 @@ constexpr native_socket kInvalidSocket = -1;
 Status last_socket_error(ReasonCode reason, const char* what) {
   return Status::failure(StatusCode::IoError, reason,
                          std::string(what) + " failed with errno " + std::to_string(errno));
+}
+
+bool interrupted_call() { return errno == EINTR; }
+
+void keep_from_children(native_socket socket) {
+  const int flags = ::fcntl(socket, F_GETFD);
+  if (flags >= 0) (void)::fcntl(socket, F_SETFD, flags | FD_CLOEXEC);
 }
 #endif
 
@@ -127,6 +144,40 @@ void Socket::set_nodelay(bool enabled) {
   (void)::setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
+void Socket::set_send_timeout(u32 milliseconds) {
+  if (handle_ == -1) return;
+#if defined(_WIN32)
+  const DWORD value = milliseconds;
+#else
+  timeval value{};
+  value.tv_sec = static_cast<decltype(value.tv_sec)>(milliseconds / 1000);
+  value.tv_usec = static_cast<decltype(value.tv_usec)>((milliseconds % 1000) * 1000);
+#endif
+  (void)::setsockopt(static_cast<native_socket>(handle_), SOL_SOCKET, SO_SNDTIMEO,
+                     reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+void Socket::finish_sending() {
+  if (handle_ == -1) return;
+#if defined(_WIN32)
+  (void)::shutdown(static_cast<native_socket>(handle_), SD_SEND);
+#else
+  (void)::shutdown(static_cast<native_socket>(handle_), SHUT_WR);
+#endif
+}
+
+void Socket::interrupt() {
+  if (handle_ == -1) return;
+#if defined(_WIN32)
+  // The shutdown makes every later receive fail at once, but on Windows it leaves
+  // one that already waits asleep: that one is cancelled.
+  (void)::shutdown(static_cast<native_socket>(handle_), SD_BOTH);
+  (void)::CancelIoEx(reinterpret_cast<HANDLE>(handle_), nullptr);
+#else
+  (void)::shutdown(static_cast<native_socket>(handle_), SHUT_RDWR);
+#endif
+}
+
 Status tcp_listen(const std::string& address, u16 port, Socket& out, u16& bound_port) {
   if (!ensure_network()) {
     return Status::failure(StatusCode::IoError, ReasonCode::TransportError,
@@ -137,6 +188,7 @@ Status tcp_listen(const std::string& address, u16 port, Socket& out, u16& bound_
   if (!status.ok()) return status;
   const native_socket listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (listener == kInvalidSocket) return last_socket_error(ReasonCode::TransportError, "socket");
+  keep_from_children(listener);
   {
     const int reuse = 1;
 #if defined(_WIN32)
@@ -185,6 +237,7 @@ Status tcp_connect(const std::string& address, u16 port, Socket& out) {
   if (!status.ok()) return status;
   const native_socket socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (socket == kInvalidSocket) return last_socket_error(ReasonCode::TransportError, "socket");
+  keep_from_children(socket);
   if (::connect(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     Status failure = last_socket_error(ReasonCode::TransportError, "connect");
     close_native(socket);
@@ -206,11 +259,15 @@ Status tcp_accept(const Socket& listener, Socket& out, std::string& peer) {
 #else
   socklen_t length = sizeof(remote);
 #endif
-  const native_socket accepted = ::accept(static_cast<native_socket>(listener.native()),
-                                          reinterpret_cast<sockaddr*>(&remote), &length);
+  native_socket accepted = kInvalidSocket;
+  do {
+    accepted = ::accept(static_cast<native_socket>(listener.native()), reinterpret_cast<sockaddr*>(&remote),
+                        &length);
+  } while (accepted == kInvalidSocket && interrupted_call());
   if (accepted == kInvalidSocket) {
     return last_socket_error(ReasonCode::TransportClosed, "accept");
   }
+  keep_from_children(accepted);
   char text[INET_ADDRSTRLEN] = {0};
   if (::inet_ntop(AF_INET, &remote.sin_addr, text, sizeof(text)) == nullptr) {
     // text is zero-initialized and the literal fits, so the result is always
@@ -256,6 +313,7 @@ Status FramedConnection::read_exact(void* out, std::size_t length) {
                              "peer closed the connection mid-frame");
     }
     if (chunk < 0) {
+      if (interrupted_call()) continue;
       return last_socket_error(ReasonCode::TransportError, "recv");
     }
     cursor += chunk;
@@ -289,6 +347,7 @@ Status FramedConnection::send_frame(u32 type, const std::vector<u8>& payload) {
 #else
       const ssize_t chunk = ::send(socket, data + offset, remaining, OVERSUB_SEND_FLAGS);
 #endif
+      if (chunk < 0 && interrupted_call()) continue;
       if (chunk <= 0) return last_socket_error(ReasonCode::TransportError, "send");
       offset += static_cast<std::size_t>(chunk);
     }
@@ -323,6 +382,9 @@ Status FramedConnection::recv_frame(u32& type, std::vector<u8>& payload) {
   payload.resize(length);
   if (length == 0) return Status::success();
   status = read_exact(payload.data(), payload.size());
+  // The header announced a payload: an end of stream here is never a clean one,
+  // even when not a single payload byte has arrived.
+  if (status.reason == ReasonCode::TransportClosed) status.reason = ReasonCode::FrameTruncated;
   if (!status.ok()) return status;
   return Status::success();
 }

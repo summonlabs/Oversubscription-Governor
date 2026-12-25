@@ -30,5 +30,8 @@ int main() {
               ratio_to_string(decision.evaluation.accounting.configured_ratio).c_str(),
               ratio_to_string(decision.evaluation.accounting.effective_ratio).c_str(),
               decision.evaluation.accounting.ratio_reduced_by_degradation ? "true" : "false");
-  return 0;
+  return decision.evaluation.accounting.ratio_reduced_by_degradation &&
+                 decision.evaluation.accounting.overage > 0 && decision.fenced
+             ? 0
+             : 1;
 }

@@ -1,6 +1,7 @@
 #include "oversub/governor.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "oversub/clock.hpp"
@@ -44,6 +45,46 @@ bool fence_worthy(Outcome outcome) {
          outcome == Outcome::ConflictingInput;
 }
 
+// Accepted evidence ids remembered for each domain and evidence kind.
+constexpr std::size_t kAcceptedEvidenceIds = 256;
+
+// A digest that comes with a policy must belong to its contents. Without one the
+// runtime computes it.
+Status check_supplied_digest(const OversubscriptionPolicy& policy) {
+  if (policy.digest.is_zero() || policy_digest(policy) == policy.digest) return Status::success();
+  return fail(StatusCode::IntegrityFailure, ReasonCode::PolicyDigestMismatch,
+              "policy digest does not match its contents");
+}
+
+// The explanation of a decision within `limits` and the budget of the caller,
+// which both cover the decision lines too. A budget too small for these lines
+// goes to the evaluation alone.
+std::string bounded_explanation(const PolicyLimits& limits, const Decision& decision,
+                                const ExplainOptions& options) {
+  std::string tail = "decision: id=" + decision.id.to_string() + " raw=" + to_string(decision.raw_outcome) +
+                     " effective=" + to_string(decision.effective_outcome) +
+                     " authorized=" + (decision.new_oversubscription_authorized ? "true" : "false") +
+                     " increment=" + std::to_string(decision.authorized_increment_units) +
+                     " fenced=" + (decision.fenced ? "true" : "false") +
+                     " confirmations=" + std::to_string(decision.confirmations) + "\n";
+  tail += "decision_digest: " + decision.decision_digest.to_hex() + "\n";
+  constexpr u32 kTailLines = 2;
+  // The policy that justified the decision, which may have been replaced since.
+  OversubscriptionPolicy policy;
+  policy.id = decision.evaluation.authority.policy;
+  policy.generation = decision.evaluation.authority.policy_generation;
+  policy.limits = limits;
+  ExplainOptions body = options;
+  body.max_lines = std::min({options.max_lines, limits.max_explanation_lines, kHardMaxExplanationLines});
+  body.max_bytes = std::min({options.max_bytes, limits.max_explanation_bytes, kHardMaxExplanationBytes});
+  if (body.max_lines <= kTailLines || body.max_bytes <= tail.size()) {
+    return explain_evaluation(policy, decision.evaluation, body);
+  }
+  body.max_lines -= kTailLines;
+  body.max_bytes -= static_cast<u32>(tail.size());
+  return explain_evaluation(policy, decision.evaluation, body) + tail;
+}
+
 }  // namespace
 
 // -------------------------------------------------------------- EvaluationJob --
@@ -57,9 +98,16 @@ bool EvaluationJob::cancelled() const { return cancel_flag_.load(); }
 
 bool EvaluationJob::cancel() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (done_) return false;
+  if (done_ || committed_) return false;
   cancel_requested_ = true;
   cancel_flag_.store(true);
+  return true;
+}
+
+bool EvaluationJob::begin_commit() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (cancel_requested_) return false;
+  committed_ = true;
   return true;
 }
 
@@ -112,6 +160,7 @@ IncarnationId Governor::incarnation() const {
 }
 
 Status Governor::open(const GovernorOptions& options, OversubscriptionPolicy initial_policy) {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (open_) return fail(StatusCode::AlreadyExists, ReasonCode::None, "governor is already open");
@@ -147,7 +196,12 @@ Status Governor::open(const GovernorOptions& options, OversubscriptionPolicy ini
   }
 
   {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    shutting_down_ = false;   // a runtime that was closed can be opened again
+  }
+  {
     std::lock_guard<std::mutex> lock(mutex_);
+    issued_authority_.clear();
     if (report.outcome == LoadOutcome::Fresh) {
       status = initialize_locked(options_, std::move(initial_policy));
       if (!status.ok()) {
@@ -195,13 +249,15 @@ Status Governor::open(const GovernorOptions& options, OversubscriptionPolicy ini
 
 Status Governor::initialize_locked(const GovernorOptions& options, OversubscriptionPolicy initial_policy) {
   (void)options;
+  Status status = check_supplied_digest(initial_policy);
+  if (!status.ok()) return status;
   if (!initial_policy.id.valid()) initial_policy.id = OversubscriptionPolicyId(1);
   initial_policy.generation = PolicyGeneration(1);
   for (auto& domain : initial_policy.domains) {
     if (!domain.generation.valid()) domain.generation = DomainGeneration(1);
   }
   compute_policy_digest(initial_policy);
-  Status status = validate_policy(initial_policy);
+  status = validate_policy(initial_policy);
   if (!status.ok()) return status;
 
   DurableState fresh;
@@ -216,13 +272,15 @@ Status Governor::initialize_locked(const GovernorOptions& options, Oversubscript
   index_.rebuild(state_.policy);
   slots_.clear();
   slot_index_.clear();
+  clock_.restore(state_.tick);
   ++stats_.policy_installs;
   state_dirty_ = true;
   return persist_state_locked(true);
 }
 
 Status Governor::close() {
-  Status status = shutdown();
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  Status status = shutdown_serialized();
   std::lock_guard<std::mutex> lock(mutex_);
   if (open_) {
     store_.close();
@@ -232,6 +290,11 @@ Status Governor::close() {
 }
 
 Status Governor::shutdown() {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  return shutdown_serialized();
+}
+
+Status Governor::shutdown_serialized() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     accepting_ = false;
@@ -267,11 +330,41 @@ Status Governor::shutdown() {
 
 // ------------------------------------------------------------- configuration --
 
+Governor::Checkpoint Governor::checkpoint_locked() const {
+  Checkpoint before;
+  before.policy = state_.policy;
+  before.policy_generation = state_.policy_generation;
+  before.policy_digest = state_.policy_digest;
+  before.epoch = state_.epoch;
+  before.publishers = state_.publishers;
+  before.domains = state_.domains;
+  before.slots = slots_;
+  before.clock = clock_;
+  return before;
+}
+
+Status Governor::save_or_restore_locked(Checkpoint before) {
+  state_dirty_ = true;
+  Status status = persist_state_locked(true);
+  if (status.ok()) return status;
+  state_.policy = std::move(before.policy);
+  state_.policy_generation = before.policy_generation;
+  state_.policy_digest = before.policy_digest;
+  state_.epoch = before.epoch;
+  state_.publishers = std::move(before.publishers);
+  state_.domains = std::move(before.domains);
+  slots_ = std::move(before.slots);
+  clock_ = before.clock;
+  index_.rebuild(state_.policy);
+  return status;
+}
+
 Status Governor::install_policy(const OversubscriptionPolicy& policy, u64 tick_value) {
+  Status status = check_supplied_digest(policy);
+  if (!status.ok()) return status;
   std::lock_guard<std::mutex> lock(mutex_);
   if (!open_) return fail(StatusCode::InvalidArgument, ReasonCode::PersistenceNotInitialized, "not open");
   if (!accepting_) return fail(StatusCode::ShuttingDown, ReasonCode::ShuttingDown, "runtime is shutting down");
-  if (tick_value != 0) clock_.observe(tick_value);
 
   OversubscriptionPolicy next = policy;
   const u64 next_policy_generation = state_.policy.generation.valid() ? state_.policy.generation.value() + 1 : 1;
@@ -288,8 +381,14 @@ Status Governor::install_policy(const OversubscriptionPolicy& policy, u64 tick_v
     }
     if (domain_config_digest(*previous) == domain_config_digest(domain)) {
       domain.generation = previous->generation;   // unchanged content keeps its generation
-    } else if (previous->generation.value() + 1 > domain.generation.value()) {
-      domain.generation = DomainGeneration(previous->generation.value() + 1);
+    } else {
+      u64 next_domain_generation = 0;
+      if (!add_checked(previous->generation.value(), 1, next_domain_generation)) {
+        return fail(StatusCode::Overflow, ReasonCode::ArithmeticOverflow, "domain generation overflow");
+      }
+      if (next_domain_generation > domain.generation.value()) {
+        domain.generation = DomainGeneration(next_domain_generation);
+      }
     }
     if (!domain.generation.valid()) domain.generation = DomainGeneration(1);
   }
@@ -297,19 +396,22 @@ Status Governor::install_policy(const OversubscriptionPolicy& policy, u64 tick_v
 
   if (state_.policy.generation.valid() &&
       policy_content_digest(state_.policy) == policy_content_digest(next)) {
+    if (tick_value != 0) clock_.observe(tick_value);
     return Status::success();  // idempotent reinstall of identical content
   }
-  Status status = validate_policy(next);
+  status = validate_policy(next);
   if (!status.ok()) return status;
 
+  Checkpoint before = checkpoint_locked();
+  if (tick_value != 0) clock_.observe(tick_value);
   drop_evidence_content_locked(ReasonCode::PolicyGenerationMismatch);
   state_.policy = std::move(next);
   state_.policy_generation = state_.policy.generation;
   state_.policy_digest = state_.policy.digest;
   index_.rebuild(state_.policy);
-  ++stats_.policy_installs;
-  state_dirty_ = true;
-  return persist_state_locked(true);
+  status = save_or_restore_locked(std::move(before));
+  if (status.ok()) ++stats_.policy_installs;
+  return status;
 }
 
 Status Governor::advance_epoch(FabricEpoch next) {
@@ -319,21 +421,41 @@ Status Governor::advance_epoch(FabricEpoch next) {
     return fail(StatusCode::InvalidArgument, ReasonCode::EpochNotAdvanced,
                 "the fabric epoch must strictly advance");
   }
+  Checkpoint before = checkpoint_locked();
   state_.epoch = next;
-  ++stats_.epoch_advances;
   drop_evidence_content_locked(ReasonCode::EpochMismatch);
+  for (auto& slot : slots_) {
+    // Evidence of the old epoch is refused for its epoch. Its ids are free again:
+    // a publisher that registers anew also starts its sequence anew.
+    slot.accepted.clear();
+    slot.state.evidence_id = EvidenceId(0);
+    slot.state.payload_digest = Digest::zero();
+  }
   for (auto& registration : state_.publishers) {
+    if (registration.fenced) continue;   // keeps the reason it was fenced for
     registration.fenced = true;
     registration.fence_reason = ReasonCode::EpochNotAdvanced;
+  }
+  // Every governed domain is fenced, also one that was never evaluated.
+  for (const auto& domain : state_.policy.domains) {
+    if (state_.domains.size() >= kMaxDomainsState) break;
+    if (find_domain_state_locked(domain.id) != nullptr) continue;
+    DomainRuntimeState governed;
+    governed.domain = domain.id;
+    governed.generation = domain.generation;
+    state_.domains.push_back(governed);
   }
   for (auto& domain : state_.domains) {
     domain.fenced = true;
     domain.fence_reason = ReasonCode::EpochMismatch;
     domain.fence_epoch = next;
     domain.sticky_outcome = Outcome::Stale;
+    domain.confirmations = 0;
+    domain.last_escalation_tick = clock_.tick();
   }
-  state_dirty_ = true;
-  return persist_state_locked(true);
+  const Status status = save_or_restore_locked(std::move(before));
+  if (status.ok()) ++stats_.epoch_advances;
+  return status;
 }
 
 Status Governor::advance_tick(u64 delta) {
@@ -366,19 +488,27 @@ Status Governor::register_publisher(PublisherId publisher, IncarnationId incarna
   if (!epoch.valid() || epoch.value() != state_.epoch.value()) {
     return fail(StatusCode::Stale, ReasonCode::EpochMismatch, "publisher epoch does not match the fabric epoch");
   }
-  if (tick_value != 0) clock_.observe(tick_value);
   for (auto& registration : state_.publishers) {
     if (!(registration.publisher == publisher)) continue;
     if (registration.incarnation == incarnation) {
       if (registration.fenced) {
+        // Registering in the new epoch lifts the fence the epoch advance raised.
+        // A publisher that was fenced itself cannot lift that fence by returning.
+        if (registration.fence_reason != ReasonCode::EpochNotAdvanced ||
+            registration.epoch.value() == epoch.value()) {
+          return fail(StatusCode::Fenced, ReasonCode::PublisherFenced,
+                      "publisher is fenced; adopt_incarnation is required to lift the fence");
+        }
+        Checkpoint before = checkpoint_locked();
+        if (tick_value != 0) clock_.observe(tick_value);
         registration.fenced = false;
         registration.fence_reason = ReasonCode::None;
         registration.epoch = epoch;
         registration.last_sequence = 0;
         registration.registered_tick = clock_.tick();
-        state_dirty_ = true;
-        return persist_state_locked(true);
+        return save_or_restore_locked(std::move(before));
       }
+      if (tick_value != 0) clock_.observe(tick_value);
       return Status::success();
     }
     return fail(StatusCode::Fenced, ReasonCode::PublisherIncarnationStale,
@@ -387,14 +517,15 @@ Status Governor::register_publisher(PublisherId publisher, IncarnationId incarna
   if (state_.publishers.size() >= kMaxPublishers) {
     return fail(StatusCode::OutOfRange, ReasonCode::LimitExceeded, "publisher table is full");
   }
+  Checkpoint before = checkpoint_locked();
+  if (tick_value != 0) clock_.observe(tick_value);
   PublisherRegistration registration;
   registration.publisher = publisher;
   registration.incarnation = incarnation;
   registration.epoch = epoch;
   registration.registered_tick = clock_.tick();
   state_.publishers.push_back(registration);
-  state_dirty_ = true;
-  return persist_state_locked(true);
+  return save_or_restore_locked(std::move(before));
 }
 
 Status Governor::adopt_incarnation(PublisherId publisher, IncarnationId incarnation, FabricEpoch epoch,
@@ -408,23 +539,28 @@ Status Governor::adopt_incarnation(PublisherId publisher, IncarnationId incarnat
   if (epoch.value() != state_.epoch.value()) {
     return fail(StatusCode::Stale, ReasonCode::EpochMismatch, "publisher epoch does not match the fabric epoch");
   }
-  if (tick_value != 0) clock_.observe(tick_value);
   for (auto& registration : state_.publishers) {
     if (!(registration.publisher == publisher)) continue;
+    if (registration.incarnation == incarnation && !registration.fenced &&
+        registration.epoch.value() == epoch.value()) {
+      if (tick_value != 0) clock_.observe(tick_value);
+      return Status::success();
+    }
+    Checkpoint before = checkpoint_locked();
+    if (tick_value != 0) clock_.observe(tick_value);
     if (registration.incarnation == incarnation) {
       // Re-registration of the same incarnation (for example after an epoch
       // advance) clears the fence and starts a fresh sequence in the new epoch.
-      if (!registration.fenced && registration.epoch.value() == epoch.value()) return Status::success();
+      // Within one epoch the sequence goes on, so nothing can be replayed.
       registration.fenced = false;
       registration.fence_reason = ReasonCode::None;
+      if (registration.epoch.value() != epoch.value()) registration.last_sequence = 0;
       registration.epoch = epoch;
-      registration.last_sequence = 0;
       registration.registered_tick = clock_.tick();
       for (auto& slot : slots_) {
         if (slot.state.publisher == publisher) slot.state.revalidation_required = true;
       }
-      state_dirty_ = true;
-      return persist_state_locked(true);
+      return save_or_restore_locked(std::move(before));
     }
     registration.incarnation = incarnation;
     registration.epoch = epoch;
@@ -435,8 +571,7 @@ Status Governor::adopt_incarnation(PublisherId publisher, IncarnationId incarnat
     for (auto& slot : slots_) {
       if (slot.state.publisher == publisher) slot.state.revalidation_required = true;
     }
-    state_dirty_ = true;
-    return persist_state_locked(true);
+    return save_or_restore_locked(std::move(before));
   }
   return fail(StatusCode::NotFound, ReasonCode::PublisherNotRegistered, "publisher is not registered");
 }
@@ -446,10 +581,10 @@ Status Governor::fence_publisher(PublisherId publisher, ReasonCode reason) {
   if (!open_) return fail(StatusCode::InvalidArgument, ReasonCode::PersistenceNotInitialized, "not open");
   for (auto& registration : state_.publishers) {
     if (!(registration.publisher == publisher)) continue;
+    Checkpoint before = checkpoint_locked();
     registration.fenced = true;
     registration.fence_reason = reason;
-    state_dirty_ = true;
-    return persist_state_locked(true);
+    return save_or_restore_locked(std::move(before));
   }
   return fail(StatusCode::NotFound, ReasonCode::PublisherNotRegistered, "publisher is not registered");
 }
@@ -503,7 +638,7 @@ Governor::IngestRollback Governor::capture_rollback_locked(OversubscriptionDomai
   IngestRollback rollback;
   if (const EvidenceSlot* slot = find_slot(domain, kind); slot != nullptr) {
     rollback.has_slot = true;
-    rollback.slot = slot->state;
+    rollback.slot = *slot;
   }
   for (const auto& registration : state_.publishers) {
     if (registration.publisher == publisher) {
@@ -519,8 +654,9 @@ Governor::IngestRollback Governor::capture_rollback_locked(OversubscriptionDomai
 void Governor::restore_rollback_locked(const IngestRollback& rollback, OversubscriptionDomainId domain,
                                        EvidenceKind kind) {
   if (rollback.has_slot) {
-    EvidenceSlot& slot = ensure_slot(domain, kind);
-    slot.state = rollback.slot;
+    ensure_slot(domain, kind) = rollback.slot;
+  } else if (slot_index_.erase(slot_key(domain, kind)) != 0) {
+    slots_.pop_back();   // the slot was created last, by the publication that failed
   }
   if (rollback.has_registration) {
     for (auto& registration : state_.publishers) {
@@ -530,6 +666,12 @@ void Governor::restore_rollback_locked(const IngestRollback& rollback, Oversubsc
       }
     }
   }
+}
+
+void Governor::remember_accepted(EvidenceSlot& slot) {
+  slot.accepted.push_back(AcceptedEvidence{slot.state.publisher, slot.state.incarnation, slot.state.evidence_id,
+                                           slot.state.payload_digest, slot.state.generation});
+  if (slot.accepted.size() > kAcceptedEvidenceIds) slot.accepted.pop_front();
 }
 
 Status Governor::ingest_locked(EvidenceKind kind, OversubscriptionDomainId domain, u64 claimed_generation,
@@ -542,7 +684,7 @@ Status Governor::ingest_locked(EvidenceKind kind, OversubscriptionDomainId domai
     return fail(StatusCode::NotFound, ReasonCode::DomainNotInPolicy,
                 "evidence was published for a domain the policy does not cover");
   }
-  if (epoch.value() != state_.epoch.value()) {
+  if (epoch.value() != state_.epoch.value() || provenance.epoch.value() != state_.epoch.value()) {
     return fail(StatusCode::Stale, ReasonCode::EpochMismatch, "evidence epoch does not match the fabric epoch");
   }
   PublisherRegistration* registration = nullptr;
@@ -570,26 +712,43 @@ Status Governor::ingest_locked(EvidenceKind kind, OversubscriptionDomainId domai
     return fail(StatusCode::InvalidArgument, ReasonCode::InvalidField, "evidence sequence must be non-zero");
   }
 
-  EvidenceSlot& slot = ensure_slot(domain, kind);
-  if (slot.state.evidence_id.valid() && slot.state.evidence_id == provenance.evidence_id) {
-    if (slot.state.payload_digest == payload_digest) {
+  // A refused publication leaves no trace, so the slot is only created below.
+  const EvidenceSlot* known = find_slot(domain, kind);
+  if (known == nullptr && slots_.size() >= kMaxEvidenceSlots) {
+    // A state file with more slots than this could not be loaded again.
+    return fail(StatusCode::OutOfRange, ReasonCode::LimitExceeded, "evidence generation table is full");
+  }
+  const EvidenceSlotState current = known != nullptr ? known->state : EvidenceSlotState{};
+  const auto republished = [&](const Digest& accepted_digest, u64 accepted_generation) {
+    if (accepted_digest == payload_digest) {
       duplicate = true;
-      out_generation = slot.state.generation;
+      out_generation = accepted_generation;
       return Status::success();
     }
     return fail(StatusCode::Conflict, ReasonCode::EvidenceContradictory,
                 "evidence id was already published with different content");
+  };
+  if (current.evidence_id.valid() && current.evidence_id == provenance.evidence_id) {
+    return republished(current.payload_digest, current.generation);
+  }
+  if (known != nullptr) {
+    for (const AcceptedEvidence& earlier : known->accepted) {
+      if (earlier.evidence_id == provenance.evidence_id && earlier.publisher == provenance.publisher &&
+          earlier.incarnation == provenance.incarnation) {
+        return republished(earlier.payload_digest, earlier.generation);
+      }
+    }
   }
   if (provenance.sequence <= registration->last_sequence) {
     return fail(StatusCode::Stale, ReasonCode::PublisherSequenceReplayed,
                 "evidence sequence is not ahead of the last accepted sequence");
   }
-  const u64 expected = slot.state.generation + 1;
+  const u64 expected = current.generation + 1;
   if (expected == 0) return fail(StatusCode::Overflow, ReasonCode::ArithmeticOverflow, "generation overflow");
-  if (claimed_generation == slot.state.generation && slot.state.generation != 0) {
-    if (slot.state.payload_digest == payload_digest) {
+  if (claimed_generation == current.generation && current.generation != 0) {
+    if (current.payload_digest == payload_digest) {
       duplicate = true;
-      out_generation = slot.state.generation;
+      out_generation = current.generation;
       return Status::success();
     }
     return fail(StatusCode::Stale, ReasonCode::SnapshotOutOfOrder,
@@ -604,6 +763,7 @@ Status Governor::ingest_locked(EvidenceKind kind, OversubscriptionDomainId domai
                 "evidence generation is not the next generation");
   }
   out_generation = expected;
+  EvidenceSlot& slot = ensure_slot(domain, kind);
   registration->last_sequence = provenance.sequence;
   slot.state.generation = expected;
   slot.state.evidence_id = provenance.evidence_id;
@@ -657,13 +817,12 @@ IngestOutcome Governor::ingest_capacity(const CapacitySnapshot& snapshot) {
   sync_evidence_state_locked();
   const Status save_status = persist_state_locked(true);
   if (!save_status.ok()) {
-    slot.has_content = false;
-    slot.capacity.reset();
     restore_rollback_locked(rollback, snapshot.domain, EvidenceKind::Capacity);
     --stats_.evidence_accepted;
     ++stats_.evidence_rejected;
     return IngestOutcome{save_status, 0, false};
   }
+  remember_accepted(slot);
   return IngestOutcome{Status::success(), generation, false};
 }
 
@@ -702,13 +861,12 @@ IngestOutcome Governor::ingest_reservations(const ReservationSnapshot& snapshot)
   sync_evidence_state_locked();
   const Status save_status = persist_state_locked(true);
   if (!save_status.ok()) {
-    slot.has_content = false;
-    slot.reservations.reset();
     restore_rollback_locked(rollback, snapshot.domain, EvidenceKind::Reservation);
     --stats_.evidence_accepted;
     ++stats_.evidence_rejected;
     return IngestOutcome{save_status, 0, false};
   }
+  remember_accepted(slot);
   return IngestOutcome{Status::success(), generation, false};
 }
 
@@ -747,13 +905,12 @@ IngestOutcome Governor::ingest_admissions(const AdmissionSnapshot& snapshot) {
   sync_evidence_state_locked();
   const Status save_status = persist_state_locked(true);
   if (!save_status.ok()) {
-    slot.has_content = false;
-    slot.admissions.reset();
     restore_rollback_locked(rollback, snapshot.domain, EvidenceKind::Admission);
     --stats_.evidence_accepted;
     ++stats_.evidence_rejected;
     return IngestOutcome{save_status, 0, false};
   }
+  remember_accepted(slot);
   return IngestOutcome{Status::success(), generation, false};
 }
 
@@ -777,8 +934,12 @@ Status Governor::append_journal_locked(const AuditRecord& record) {
 }
 
 Status Governor::compact_journal_locked() {
+  // Compaction drops journal records the state file may not contain yet: a fence,
+  // the decision counter. The state file therefore catches up first.
+  Status status = persist_state_locked(true);
+  if (!status.ok()) return status;
   const u64 keep = std::min<u64>(options_.journal_compaction_records, options_.max_journal_records);
-  Status status = store_.compact_journal(state_.audit, keep);
+  status = store_.compact_journal(state_.audit, keep);
   if (!status.ok()) return status;
   if (state_.audit.size() > keep) {
     const std::size_t excess = state_.audit.size() - static_cast<std::size_t>(keep);
@@ -819,17 +980,19 @@ Status Governor::persist_state_locked(bool force) {
   return Status::success();
 }
 
-Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out,
-                                 const std::atomic<bool>* cancel) {
+Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out, EvaluationJob* job) {
   if (!open_) return fail(StatusCode::InvalidArgument, ReasonCode::PersistenceNotInitialized, "not open");
   // Work that was accepted before shutdown is drained rather than refused: the
   // accepting_ gate is enforced at the public entry points only.
   if (!request.domain.valid()) {
     return fail(StatusCode::InvalidArgument, ReasonCode::InvalidIdentity, "evaluation domain unset");
   }
+  u64 next_decision = 0;
+  if (!add_checked(state_.decisions_issued, 1, next_decision)) {
+    return fail(StatusCode::Overflow, ReasonCode::ArithmeticOverflow, "decision id overflow");
+  }
   u64 tick_value = request.tick;
   if (tick_value < clock_.tick()) tick_value = clock_.tick();
-  clock_.observe(tick_value);
 
   AuthorityExpectation expectation;
   expectation.epoch = state_.epoch;
@@ -847,14 +1010,15 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
   expectation.admission_generation =
       AdmissionSnapshotGeneration(admission_slot != nullptr ? admission_slot->state.generation : 0);
 
+  // Evidence that requires revalidation (its publisher incarnation was replaced)
+  // supports no new decision until it is published again.
+  const auto live = [](const EvidenceSlot* slot) {
+    return slot != nullptr && slot->has_content && !slot->state.revalidation_required;
+  };
   DomainEvidence evidence;
-  if (capacity_slot != nullptr && capacity_slot->has_content) evidence.capacity = capacity_slot->capacity.get();
-  if (reservation_slot != nullptr && reservation_slot->has_content) {
-    evidence.reservations = reservation_slot->reservations.get();
-  }
-  if (admission_slot != nullptr && admission_slot->has_content) {
-    evidence.admissions = admission_slot->admissions.get();
-  }
+  if (live(capacity_slot)) evidence.capacity = capacity_slot->capacity.get();
+  if (live(reservation_slot)) evidence.reservations = reservation_slot->reservations.get();
+  if (live(admission_slot)) evidence.admissions = admission_slot->admissions.get();
 
   EvaluationResult result;
   if (domain == nullptr) {
@@ -862,6 +1026,7 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
     result.reason = ReasonCode::DomainNotInPolicy;
     result.detail = "the policy does not cover this domain";
     result.accounting.domain = request.domain;
+    result.accounting.binding_constraint = Constraint::DomainNotCovered;
     result.authority.domain = request.domain;
     result.authority.policy = state_.policy.id;
     result.authority.policy_generation = state_.policy.generation;
@@ -875,6 +1040,7 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
                                               request.domain, ResourceId{}, PoolId{}, ServiceClassId{}, 0,
                                               ReasonCode::DomainNotInPolicy,
                                               "the domain is not covered by policy; no authority exists"});
+    finalize_evaluation_result(result);
   } else {
     result = evaluate_domain(state_.policy, index_, *domain, expectation, evidence, tick_value);
   }
@@ -885,64 +1051,78 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
     working = *previous;
   } else {
     working.domain = request.domain;
-    working.generation = expectation.domain_generation;
-    working.sticky_outcome = result.outcome;
-    working.last_raw_outcome = result.outcome;
   }
 
   const HysteresisPolicy& hysteresis = state_.policy.hysteresis;
+  // The journal holds the announced outcome, so a domain rebuilt from it shows an
+  // AT_LIMIT that still awaits its confirmations as WITHIN_POLICY.
+  if (working.sticky_outcome == Outcome::WithinPolicy && working.last_raw_outcome == Outcome::AtLimit) {
+    working.sticky_outcome = Outcome::AtLimit;
+  }
   Outcome effective = result.outcome;
   const u32 raw_severity = outcome_severity(result.outcome);
   const u32 sticky_severity = outcome_severity(working.sticky_outcome);
-  if (raw_severity >= 2) {
-    // Restriction is never delayed by hysteresis.
-    if (raw_severity > sticky_severity) working.last_escalation_tick = tick_value;
-    working.sticky_outcome = result.outcome;
-    // Restriction is immediate; any partially accumulated relaxation
-    // confirmations are discarded rather than carried into the next relaxation.
-    working.confirmations = 0;
-    effective = result.outcome;
-  } else if (raw_severity == 1) {
-    if (sticky_severity >= 2) {
-      effective = working.sticky_outcome;
-      working.confirmations = 0;
-    } else {
-      if (working.sticky_outcome != Outcome::AtLimit) {
-        working.sticky_outcome = Outcome::AtLimit;
-        working.confirmations = 0;
-      }
-      working.confirmations += 1;
-      effective = working.confirmations >= hysteresis.escalation_confirmations ? Outcome::AtLimit
-                                                                              : Outcome::WithinPolicy;
-    }
-  } else if (sticky_severity == 0) {
-    working.sticky_outcome = result.outcome;
-    working.confirmations = 0;
-    effective = result.outcome;
-  } else {
+  // Lower severity is a relaxation. REDUCTION_REQUIRED is one after an outcome that
+  // fenced the domain; after STALE or UNKNOWN it is the first restriction that is
+  // known again and takes effect at once.
+  const bool relaxation =
+      raw_severity < sticky_severity &&
+      (raw_severity < 2 ||
+       (result.outcome == Outcome::ReductionRequired && fence_worthy(working.sticky_outcome)));
+  if (relaxation) {
+    // Only an unbroken run of the same outcome confirms it: neither the count of
+    // AT_LIMIT announcements nor the confirmations of another outcome carry over.
+    if (working.last_raw_outcome != result.outcome) working.confirmations = 0;
     const u64 used = std::min<u64>(result.accounting.used_ppm_of_ceiling, kPpmScale);
-    const bool margin_ok = used + hysteresis.deescalation_margin_ppm <= kPpmScale;
+    // AT_LIMIT has no slack by definition. After STALE or UNKNOWN it grants nothing
+    // and only states what is known again, so no slack is demanded there.
+    const bool regained = result.outcome == Outcome::AtLimit && !fence_worthy(working.sticky_outcome) &&
+                          !outcome_is_authoritative(working.sticky_outcome);
+    const bool margin_ok = regained || used + hysteresis.deescalation_margin_ppm <= kPpmScale;
     const bool cooldown_ok = tick_value >= working.last_escalation_tick &&
                              tick_value - working.last_escalation_tick >= hysteresis.cooldown_ticks;
+    effective = working.sticky_outcome;
     if (!margin_ok || !cooldown_ok) {
       working.confirmations = 0;
-      effective = working.sticky_outcome;
     } else {
       working.confirmations += 1;
       if (working.confirmations >= hysteresis.deescalation_confirmations) {
         working.sticky_outcome = result.outcome;
-        working.confirmations = 0;
+        // An AT_LIMIT that was confirmed here needs no second confirmation.
+        working.confirmations = result.outcome == Outcome::AtLimit
+                                    ? static_cast<u32>(hysteresis.escalation_confirmations)
+                                    : 0;
         effective = result.outcome;
-      } else {
-        effective = working.sticky_outcome;
       }
+    }
+  } else {
+    // Restriction is never delayed by hysteresis. The cooldown counts from here
+    // when the severity rises and when the domain becomes fenced.
+    if (raw_severity > sticky_severity ||
+        (fence_worthy(result.outcome) && !fence_worthy(working.sticky_outcome))) {
+      working.last_escalation_tick = tick_value;
+    }
+    if (result.outcome == Outcome::AtLimit) {
+      if (working.sticky_outcome != Outcome::AtLimit) {
+        working.sticky_outcome = Outcome::AtLimit;
+        working.confirmations = 0;
+      } else if (working.last_raw_outcome != Outcome::AtLimit) {
+        // It stayed announced while a relaxation was being confirmed.
+        working.confirmations = static_cast<u32>(hysteresis.escalation_confirmations);
+      }
+      if (working.confirmations != std::numeric_limits<u32>::max()) working.confirmations += 1;
+      effective = working.confirmations >= hysteresis.escalation_confirmations ? Outcome::AtLimit
+                                                                              : Outcome::WithinPolicy;
+    } else {
+      working.sticky_outcome = result.outcome;
+      working.confirmations = 0;
     }
   }
   working.last_raw_outcome = result.outcome;
-  working.generation = expectation.domain_generation;
+  if (domain != nullptr) working.generation = domain->generation;
 
   Decision decision;
-  decision.id = DecisionId(state_.decisions_issued + 1);
+  decision.id = DecisionId(next_decision);
   decision.evaluation = result;
   decision.raw_outcome = result.outcome;
   decision.effective_outcome = effective;
@@ -960,12 +1140,6 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
   decision.incarnation = state_.incarnation;
   decision.epoch = state_.epoch;
   decision.decision_digest = decision_digest(decision);
-
-  if (cancel != nullptr && cancel->load()) {
-    ++stats_.cancellations;
-    return fail(StatusCode::Cancelled, ReasonCode::DecisionCancelled,
-                "evaluation was cancelled before its authoritative completion boundary");
-  }
 
   AuditRecord record;
   record.id = AuditRecordId(decision.id.value());
@@ -1000,13 +1174,28 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
 
   // Every precondition that could reject the decision is checked before the
   // durable boundary, so a durable audit record always has matching state.
-  if (previous == nullptr && state_.domains.size() >= kMaxDomainsState) {
+  if (previous == nullptr && domain != nullptr && state_.domains.size() >= kMaxDomainsState) {
     return fail(StatusCode::OutOfRange, ReasonCode::LimitExceeded, "domain runtime table is full");
+  }
+  Status status;
+  if (decisions_since_save_ != 0 && decisions_since_save_ >= options_.save_state_every_decisions) {
+    // An earlier save failed. The state file may only lag by the configured number
+    // of decisions, so it catches up before a further one is made.
+    status = persist_state_locked(true);
+    if (!status.ok()) return status;
+  }
+
+  // The completion boundary: from here on the job can no longer be cancelled, so
+  // a cancellation that was confirmed never meets a decision.
+  if (job != nullptr && !job->begin_commit()) {
+    ++stats_.cancellations;
+    return fail(StatusCode::Cancelled, ReasonCode::DecisionCancelled,
+                "evaluation was cancelled before its authoritative completion boundary");
   }
 
   // Durable first: the decision is acknowledged only after its audit record is
   // durable on stable storage. Nothing below runs if the append fails.
-  Status status = append_journal_locked(record);
+  status = append_journal_locked(record);
   if (!status.ok()) return status;
 
   ++stats_.evaluations;
@@ -1017,16 +1206,22 @@ Status Governor::evaluate_locked(const EvaluationRequest& request, Decision& out
   working.last_decision_digest = decision.decision_digest;
   if (previous != nullptr) {
     *previous = working;
-  } else {
+  } else if (domain != nullptr) {
+    // A domain the policy never covered holds no runtime state: requests for
+    // foreign domains cannot fill the table.
     state_.domains.push_back(working);
   }
+  if (domain != nullptr) issued_authority_[request.domain.value()] = decision.evaluation.authority;
+  clock_.observe(tick_value);
   state_.decisions_issued = decision.id.value();
   state_.tick = tick_value;
   ++stats_.decisions;
   ++decisions_since_save_;
   state_dirty_ = true;
-  status = persist_state_locked(false);
-  if (!status.ok()) return status;
+  // The decision is durable in the journal and in force. If the state file cannot
+  // be replaced now, that is no refusal: the save is repeated before the next
+  // decision, which is refused if it fails again.
+  (void)persist_state_locked(false);
   out = std::move(decision);
   return Status::success();
 }
@@ -1040,11 +1235,13 @@ Status Governor::evaluate(const EvaluationRequest& request, Decision& out) {
 Status Governor::submit(const EvaluationRequest& request, std::shared_ptr<EvaluationJob>& out) {
   auto job = std::make_shared<EvaluationJob>();
   u32 worker_threads = 0;
+  u32 max_pending_jobs = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!open_) return fail(StatusCode::InvalidArgument, ReasonCode::PersistenceNotInitialized, "not open");
     if (!accepting_) return fail(StatusCode::ShuttingDown, ReasonCode::ShuttingDown, "runtime is shutting down");
     worker_threads = options_.worker_threads;
+    max_pending_jobs = options_.max_pending_jobs;
   }
   if (worker_threads == 0) {
     Decision decision;
@@ -1058,7 +1255,7 @@ Status Governor::submit(const EvaluationRequest& request, std::shared_ptr<Evalua
     if (shutting_down_) {
       return fail(StatusCode::ShuttingDown, ReasonCode::ShuttingDown, "runtime is shutting down");
     }
-    if (queue_.size() >= options_.max_pending_jobs) {
+    if (queue_.size() >= max_pending_jobs) {
       return fail(StatusCode::QueueFull, ReasonCode::QueueLimitExceeded, "pending job queue is full");
     }
     queue_.push_back(PendingJob{job, request});
@@ -1083,6 +1280,10 @@ void Governor::worker_loop() {
     }
     if (!pending.job) continue;
     if (pending.job->cancelled()) {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++stats_.cancellations;
+      }
       pending.job->finish(
           fail(StatusCode::Cancelled, ReasonCode::DecisionCancelled, "job was cancelled before it started"),
           Decision{});
@@ -1092,7 +1293,7 @@ void Governor::worker_loop() {
     Status status;
     try {
       std::lock_guard<std::mutex> lock(mutex_);
-      status = evaluate_locked(pending.request, decision, &pending.job->cancel_flag_);
+      status = evaluate_locked(pending.request, decision, pending.job.get());
     } catch (const std::exception& error) {
       status = fail(StatusCode::InternalError, ReasonCode::Internal,
                     std::string("evaluation failed: ") + error.what());
@@ -1158,12 +1359,15 @@ Status Governor::revalidate(const Decision& decision, RevalidationReport& report
   struct SlotCheck {
     EvidenceKind kind;
     u64 generation;
+    u64 max_age_ticks;
     const char* what;
   };
-  const SlotCheck checks[3] = {{EvidenceKind::Capacity, authority.capacity_generation.value(), "capacity"},
+  const SlotCheck checks[3] = {{EvidenceKind::Capacity, authority.capacity_generation.value(),
+                                state_.policy.max_capacity_age_ticks, "capacity"},
                                {EvidenceKind::Reservation, authority.reservation_generation.value(),
-                                "reservation"},
-                               {EvidenceKind::Admission, authority.admission_generation.value(), "admission"}};
+                                state_.policy.max_reservation_age_ticks, "reservation"},
+                               {EvidenceKind::Admission, authority.admission_generation.value(),
+                                state_.policy.max_admission_age_ticks, "admission"}};
   for (const SlotCheck& check : checks) {
     const EvidenceSlot* slot = nullptr;
     const auto it = slot_index_.find(slot_key(authority.domain, check.kind));
@@ -1174,6 +1378,23 @@ Status Governor::revalidate(const Decision& decision, RevalidationReport& report
                      std::string("the ") + check.what +
                          " evidence that justified the decision is no longer authoritative");
     }
+    if (clock_.tick() > slot->state.observed_tick &&
+        clock_.tick() - slot->state.observed_tick > check.max_age_ticks) {
+      return invalid(ReasonCode::DecisionStale,
+                     std::string("the ") + check.what +
+                         " evidence that justified the decision has outlived its freshness budget");
+    }
+  }
+  // The rest of the vector (policy, risk budget, epoch, the fold over the member
+  // resources, the evidence digest) must be what this runtime issued.
+  const auto issued = issued_authority_.find(authority.domain.value());
+  if (runtime == nullptr || issued == issued_authority_.end() || runtime->last_decision != decision.id ||
+      runtime->last_decision_digest != decision.decision_digest ||
+      issued->second.policy != authority.policy || issued->second.risk_budget != authority.risk_budget ||
+      issued->second.epoch != authority.epoch ||
+      issued->second.resource_set_fold != authority.resource_set_fold ||
+      issued->second.input_digest != authority.input_digest) {
+    return invalid(ReasonCode::DecisionStale, "the decision is not the one this runtime issued");
   }
   report.valid = true;
   report.reason = ReasonCode::None;
@@ -1181,16 +1402,16 @@ Status Governor::revalidate(const Decision& decision, RevalidationReport& report
   return Status::success();
 }
 
+std::string explain_decision(const Decision& decision, const ExplainOptions& options) {
+  PolicyLimits limits;
+  limits.max_explanation_lines = kHardMaxExplanationLines;
+  limits.max_explanation_bytes = kHardMaxExplanationBytes;
+  return bounded_explanation(limits, decision, options);
+}
+
 Status Governor::explain(const Decision& decision, const ExplainOptions& options, std::string& out) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  out = explain_evaluation(state_.policy, decision.evaluation, options);
-  out += "decision: id=" + decision.id.to_string() + " raw=" + to_string(decision.raw_outcome) +
-         " effective=" + to_string(decision.effective_outcome) +
-         " authorized=" + (decision.new_oversubscription_authorized ? "true" : "false") +
-         " increment=" + std::to_string(decision.authorized_increment_units) +
-         " fenced=" + (decision.fenced ? "true" : "false") +
-         " confirmations=" + std::to_string(decision.confirmations) + "\n";
-  out += "decision_digest: " + decision.decision_digest.to_hex() + "\n";
+  out = bounded_explanation(state_.policy.limits, decision, options);
   return Status::success();
 }
 

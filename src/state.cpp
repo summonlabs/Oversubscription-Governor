@@ -1,7 +1,9 @@
 #include "oversub/state.hpp"
 
 #include <algorithm>
+#include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "oversub/bytes.hpp"
 
@@ -10,6 +12,81 @@ namespace {
 
 Status corrupt(ReasonCode reason, std::string detail) {
   return Status::failure(StatusCode::CorruptData, reason, std::move(detail));
+}
+
+// Values outside the declared enumerators mean nothing to this version.
+bool known(Outcome value) { return static_cast<u32>(value) <= static_cast<u32>(Outcome::ConflictingInput); }
+bool known(ReasonCode value) { return static_cast<u32>(value) <= static_cast<u32>(ReasonCode::Internal); }
+bool known(Constraint value) { return static_cast<u32>(value) <= static_cast<u32>(Constraint::DomainNotCovered); }
+bool known(EvidenceKind value) { return static_cast<u32>(value) <= static_cast<u32>(EvidenceKind::Admission); }
+
+bool known_record(const AuditRecord& record) {
+  return known(record.raw_outcome) && known(record.effective_outcome) && known(record.reason) &&
+         known(record.binding_constraint);
+}
+
+template <class Key>
+bool has_duplicates(std::vector<Key> keys) {
+  std::sort(keys.begin(), keys.end());
+  return std::adjacent_find(keys.begin(), keys.end()) != keys.end();
+}
+
+// What the decoder demands of the runtime tables beyond their encoding. The
+// encoder checks the same, so that nothing is saved that cannot be loaded. The
+// reason of a publisher fence is chosen by the caller and only shown, so it is
+// not restricted here.
+Status check_tables(const DurableState& state) {
+  std::vector<u64> publishers;
+  publishers.reserve(state.publishers.size());
+  for (const auto& p : state.publishers) publishers.push_back(p.publisher.value());
+  if (has_duplicates(std::move(publishers))) {
+    return corrupt(ReasonCode::PersistenceCorrupt, "publisher is registered twice");
+  }
+  std::vector<u64> domains;
+  domains.reserve(state.domains.size());
+  for (const auto& d : state.domains) {
+    if (!known(d.sticky_outcome) || !known(d.last_raw_outcome) || !known(d.fence_reason)) {
+      return corrupt(ReasonCode::PersistenceCorrupt, "domain runtime record holds an undefined value");
+    }
+    domains.push_back(d.domain.value());
+  }
+  if (has_duplicates(std::move(domains))) {
+    return corrupt(ReasonCode::PersistenceCorrupt, "domain runtime record exists twice");
+  }
+  std::vector<std::pair<u64, u32>> slots;
+  slots.reserve(state.evidence.size());
+  for (const auto& e : state.evidence) {
+    if (!known(e.kind)) return corrupt(ReasonCode::PersistenceCorrupt, "evidence slot holds an undefined kind");
+    slots.emplace_back(e.domain.value(), static_cast<u32>(e.kind));
+  }
+  if (has_duplicates(std::move(slots))) {
+    return corrupt(ReasonCode::PersistenceCorrupt, "evidence slot exists twice");
+  }
+  return Status::success();
+}
+
+// The bounds the decoder applies to names and counts.
+Status check_bounds(const DurableState& state) {
+  const auto too_large = [](const char* what) {
+    return Status::failure(StatusCode::OutOfRange, ReasonCode::LimitExceeded,
+                           std::string(what) + " beyond the durable bound");
+  };
+  const OversubscriptionPolicy& policy = state.policy;
+  if (policy.name.size() > kHardMaxNameLength) return too_large("policy name");
+  if (policy.domains.size() > kHardMaxDomains) return too_large("policy domains");
+  for (const auto& d : policy.domains) {
+    if (d.name.size() > kHardMaxNameLength) return too_large("domain name");
+    if (d.members.size() > kHardMaxResourcesPerDomain) return too_large("domain members");
+  }
+  if (policy.service_classes.size() > kHardMaxServiceClasses) return too_large("service classes");
+  for (const auto& c : policy.service_classes) {
+    if (c.name.size() > kHardMaxNameLength) return too_large("service class name");
+  }
+  if (state.publishers.size() > kMaxPublishers) return too_large("publisher table");
+  if (state.domains.size() > kMaxDomainsState) return too_large("domain table");
+  if (state.evidence.size() > kMaxEvidenceSlots) return too_large("evidence table");
+  if (state.audit.size() > kMaxAuditRecords) return too_large("audit table");
+  return Status::success();
 }
 
 void write_ratio(ByteWriter& w, const Ratio& r) {
@@ -180,6 +257,14 @@ bool read_policy(ByteReader& r, OversubscriptionPolicy& p) {
 }  // namespace
 
 Status serialize_state(const DurableState& state, std::vector<u8>& out) {
+  if (state.schema_version != kStateSchemaVersion) {
+    return Status::failure(StatusCode::Unsupported, ReasonCode::PersistenceVersionUnsupported,
+                           "unsupported state schema version " + std::to_string(state.schema_version));
+  }
+  Status checked = check_bounds(state);
+  if (!checked.ok()) return checked;
+  checked = check_tables(state);
+  if (!checked.ok()) return checked;
   ByteWriter w;
   w.u32(state.schema_version);
   w.u64(state.revision);
@@ -352,11 +437,17 @@ Status deserialize_state(const std::vector<u8>& buffer, DurableState& out) {
     return corrupt(ReasonCode::PersistenceCorrupt, "state trailer truncated");
   }
   if (!r.at_end()) return corrupt(ReasonCode::PersistenceCorrupt, "trailing bytes after the state payload");
+  const Status checked = check_tables(state);
+  if (!checked.ok()) return checked;
   out = std::move(state);
   return Status::success();
 }
 
 Status serialize_audit_record(const AuditRecord& record, std::vector<u8>& out) {
+  if (!known_record(record)) {
+    return Status::failure(StatusCode::InvalidArgument, ReasonCode::InvalidField,
+                           "audit record holds an undefined value");
+  }
   ByteWriter w;
   w.u64(record.id.value());
   w.u64(record.tick);
@@ -423,6 +514,9 @@ Status deserialize_audit_record(const std::vector<u8>& buffer, AuditRecord& out)
   record.binding_constraint = static_cast<Constraint>(constraint);
   record.decision = DecisionId(decision);
   if (!r.at_end()) return corrupt(ReasonCode::PersistenceCorrupt, "trailing bytes after the audit record");
+  if (!known_record(record)) {
+    return corrupt(ReasonCode::PersistenceCorrupt, "audit record holds an undefined value");
+  }
   out = std::move(record);
   return Status::success();
 }
@@ -463,7 +557,7 @@ Status rebuild_from_audit(DurableState& state, const std::vector<AuditRecord>& r
     domain.last_escalation_tick = record.last_escalation_tick;
     domain.fenced = record.fenced;
     domain.fence_reason = record.fenced ? record.reason : ReasonCode::None;
-    domain.fence_epoch = record.epoch;
+    domain.fence_epoch = record.fenced ? record.epoch : FabricEpoch(0);
     domain.last_decision = record.decision;
     domain.last_decision_digest = record.decision_digest;
     state.decisions_issued = std::max(state.decisions_issued, record.id.value());

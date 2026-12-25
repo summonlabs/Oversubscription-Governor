@@ -57,6 +57,11 @@ bool mul_div_floor_reference(u64 a, u64 b, u64 d, u64& out) {
   return true;
 }
 
+#if defined(__SIZEOF_INT128__)
+// A compiler extension, marked so that -Wpedantic accepts it.
+__extension__ typedef unsigned __int128 u128;
+#endif
+
 bool mul_div_floor(u64 a, u64 b, u64 d, u64& out) {
   if (d == 0) return false;
   if (a == 0 || b == 0) {
@@ -64,10 +69,10 @@ bool mul_div_floor(u64 a, u64 b, u64 d, u64& out) {
     return true;
   }
 #if defined(__SIZEOF_INT128__)
-  const unsigned __int128 product =
-      static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
-  const unsigned __int128 quotient = product / static_cast<unsigned __int128>(d);
-  if (quotient > static_cast<unsigned __int128>(std::numeric_limits<u64>::max())) return false;
+  const u128 product =
+      static_cast<u128>(a) * static_cast<u128>(b);
+  const u128 quotient = product / static_cast<u128>(d);
+  if (quotient > static_cast<u128>(std::numeric_limits<u64>::max())) return false;
   out = static_cast<u64>(quotient);
   return true;
 #elif defined(_MSC_VER) && defined(_M_X64)
@@ -97,12 +102,12 @@ bool mul_div_ceil(u64 a, u64 b, u64 d, u64& out) {
   u64 q = 0;
   u64 rem = 0;
 #if defined(__SIZEOF_INT128__)
-  const unsigned __int128 product =
-      static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
-  const unsigned __int128 quotient = product / static_cast<unsigned __int128>(d);
-  if (quotient > static_cast<unsigned __int128>(std::numeric_limits<u64>::max())) return false;
+  const u128 product =
+      static_cast<u128>(a) * static_cast<u128>(b);
+  const u128 quotient = product / static_cast<u128>(d);
+  if (quotient > static_cast<u128>(std::numeric_limits<u64>::max())) return false;
   q = static_cast<u64>(quotient);
-  rem = static_cast<u64>(product % static_cast<unsigned __int128>(d));
+  rem = static_cast<u64>(product % static_cast<u128>(d));
 #elif defined(_MSC_VER) && defined(_M_X64)
   u64 hi = 0;
   const u64 lo = _umul128(a, b, &hi);

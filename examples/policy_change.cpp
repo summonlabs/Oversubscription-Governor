@@ -21,6 +21,7 @@ int main() {
   SynthesizedPopulation tightened = population;
   tightened.policy.domains[0].configured_ratio = Ratio{3, 2};
   tightened.policy.domains[0].emergency_reserve_units = 5000;
+  compute_policy_digest(tightened.policy);   // the digest belongs to the contents
   if (int code = eg::report(governor.install_policy(tightened.policy, 1), "install_policy")) return code;
 
   RevalidationReport report;
@@ -34,5 +35,7 @@ int main() {
   if (int code = eg::report(governor.evaluate(request, after), "evaluate")) return code;
   std::printf("without fresh evidence: outcome=%s authorized=%s\n", to_string(after.evaluation.outcome),
               after.new_oversubscription_authorized ? "true" : "false");
-  return report.valid ? 1 : 0;
+  return before.new_oversubscription_authorized && !report.valid && !after.new_oversubscription_authorized
+             ? 0
+             : 1;
 }

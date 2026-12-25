@@ -1,6 +1,9 @@
 #include "oversub/persistence.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <ostream>
 #include <system_error>
@@ -10,6 +13,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -21,6 +25,10 @@ constexpr u32 kStateFormatVersion = 1;
 constexpr u8 kJournalMagic[4] = {'O', 'S', 'J', '1'};
 constexpr std::size_t kStateHeaderBytes = 8 + 4 + 4 + 8;
 constexpr std::size_t kJournalHeaderBytes = 4 + 4 + 4 + 8;
+// Above the size of every encoded audit record: its fixed fields and a summary
+// of full length.
+constexpr u64 kMaxJournalPayloadBytes = 512 + kMaxAuditSummary;
+constexpr u64 kMaxJournalFrameBytes = kJournalHeaderBytes + kMaxJournalPayloadBytes + 32;
 
 Status io_error(ReasonCode reason, std::string detail) {
   return Status::failure(StatusCode::IoError, reason, std::move(detail));
@@ -30,25 +38,121 @@ Status corrupt(ReasonCode reason, std::string detail) {
   return Status::failure(StatusCode::CorruptData, reason, std::move(detail));
 }
 
+#if !defined(_WIN32)
+bool sync_descriptor(int fd) {
+  int result = 0;
+  do {
+    result = ::fsync(fd);
+  } while (result != 0 && errno == EINTR);
+  return result == 0;
+}
+#endif
+
 bool flush_stream(std::FILE* file) {
 #if defined(_WIN32)
   return _commit(_fileno(file)) == 0;
 #else
-  return ::fsync(fileno(file)) == 0;
+  return sync_descriptor(fileno(file));
 #endif
 }
 
-bool sync_directory(const std::string& directory) {
+// Makes the directory entry of `path` durable. A file system that offers no
+// flush for directories reports EINVAL, which is not a failed flush.
+bool sync_parent_directory(const std::string& path) {
 #if defined(_WIN32)
-  (void)directory;
+  (void)path;
   return true;
 #else
-  const int fd = ::open(directory.c_str(), O_RDONLY);
+  std::string directory = std::filesystem::path(path).parent_path().string();
+  if (directory.empty()) directory = ".";
+  int fd = -1;
+  do {
+    fd = ::open(directory.c_str(), O_RDONLY);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) return false;
-  const bool ok = ::fsync(fd) == 0;
+  const bool ok = sync_descriptor(fd) || errno == EINVAL;
   ::close(fd);
   return ok;
 #endif
+}
+
+// Opens a file. On Windows a scanner or another reader can hold the file for a
+// moment, so the open is retried for a bounded time (about 2 s), like the
+// replacement below.
+std::FILE* open_file(const std::string& path, const char* mode) {
+#if defined(_WIN32)
+  const std::wstring wide_path = std::filesystem::path(path).wstring();
+  const std::wstring wide_mode(mode, mode + std::strlen(mode));
+  for (int attempt = 0;; ++attempt) {
+    errno = 0;
+    std::FILE* file = ::_wfopen(wide_path.c_str(), wide_mode.c_str());
+    if (file != nullptr) return file;
+    const bool held = errno == EACCES;
+    const DWORD attributes = ::GetFileAttributesW(wide_path.c_str());
+    const bool directory =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!held || directory || attempt >= 100) return nullptr;
+    ::Sleep(20);
+  }
+#else
+  return std::fopen(path.c_str(), mode);
+#endif
+}
+
+// The present length of an open file.
+bool stream_length(std::FILE* file, u64& length) {
+#if defined(_WIN32)
+  const long long value = ::_filelengthi64(_fileno(file));
+  if (value < 0) return false;
+  length = static_cast<u64>(value);
+#else
+  struct stat info {};
+  if (::fstat(fileno(file), &info) != 0) return false;
+  length = static_cast<u64>(info.st_size);
+#endif
+  return true;
+}
+
+bool cut_file(const std::string& path, u64 length) {
+  std::error_code ec;
+  std::filesystem::resize_file(path, static_cast<std::uintmax_t>(length), ec);
+  return !ec;
+}
+
+// Appends `bytes`. When `confirmed` is given, whatever stands behind that length
+// is the rest of an append that failed: it was never acknowledged, and it is
+// removed first so that the new bytes never follow unreadable ones. An append
+// that fails takes its own bytes back.
+Status append_bytes(const std::string& path, const std::vector<u8>& bytes, bool sync_writes,
+                    const u64* confirmed) {
+  std::FILE* file = open_file(path, "ab");
+  if (file == nullptr) return io_error(ReasonCode::None, "cannot append to file: " + path);
+  u64 length = 0;
+  bool ready = stream_length(file, length);
+  if (ready && confirmed != nullptr && length > *confirmed) {
+    std::fclose(file);
+    if (!cut_file(path, *confirmed)) {
+      return io_error(ReasonCode::None, "cannot remove the rest of a failed append: " + path);
+    }
+    file = open_file(path, "ab");
+    if (file == nullptr) return io_error(ReasonCode::None, "cannot append to file: " + path);
+    ready = stream_length(file, length) && length == *confirmed;
+  }
+  if (!ready) {
+    std::fclose(file);
+    return io_error(ReasonCode::None, "cannot determine the end of file: " + path);
+  }
+  const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), file);
+  const bool flushed = std::fflush(file) == 0;
+  const bool synced = !sync_writes || flush_stream(file);
+  const bool closed = std::fclose(file) == 0;
+  // The first append creates the file, so its directory entry is flushed too.
+  const bool entered = !sync_writes || length != 0 || sync_parent_directory(path);
+  if (written != bytes.size() || !flushed || !synced || !closed || !entered) {
+    (void)cut_file(path, length);
+    return io_error(ReasonCode::None, "append failed: " + path);
+  }
+  return Status::success();
 }
 
 bool replace_file(const std::string& from, const std::string& to) {
@@ -131,13 +235,33 @@ std::vector<u8> make_journal_frame(const std::vector<u8>& payload) {
   return out;
 }
 
+// The status of a file; a name that cannot be examined is an error in `ec`.
+std::filesystem::file_status examine(const std::string& path, std::error_code& ec) {
+#if defined(_WIN32)
+  // The GNU library reports a name to which access is denied as absent.
+  if (::GetFileAttributesW(std::filesystem::path(path).c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+      ec.assign(static_cast<int>(error), std::system_category());
+      return std::filesystem::file_status(std::filesystem::file_type::none);
+    }
+  }
+#endif
+  return std::filesystem::status(path, ec);
+}
+
 }  // namespace
 
 Status read_file_bounded(const std::string& path, u64 max_bytes, std::vector<u8>& out) {
   std::error_code ec;
-  const auto status = std::filesystem::status(path, ec);
-  if (ec || !std::filesystem::exists(status)) {
+  const auto status = examine(path, ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
     return Status::failure(StatusCode::NotFound, ReasonCode::None, "file not found: " + path);
+  }
+  // A file that cannot be examined exists as far as anyone knows: it is an
+  // error, never an absent file.
+  if (ec || !std::filesystem::exists(status)) {
+    return io_error(ReasonCode::None, "cannot examine file: " + path);
   }
   if (!std::filesystem::is_regular_file(status)) {
     return io_error(ReasonCode::PersistenceCorrupt, "not a regular file: " + path);
@@ -148,7 +272,7 @@ Status read_file_bounded(const std::string& path, u64 max_bytes, std::vector<u8>
     return Status::failure(StatusCode::OutOfRange, ReasonCode::PersistenceTooLarge,
                            "file exceeds the configured bound: " + path);
   }
-  std::FILE* file = std::fopen(path.c_str(), "rb");
+  std::FILE* file = open_file(path, "rb");
   if (file == nullptr) return io_error(ReasonCode::None, "cannot open file: " + path);
   std::vector<u8> buffer(static_cast<std::size_t>(size));
   const std::size_t read = buffer.empty() ? 0 : std::fread(buffer.data(), 1, buffer.size(), file);
@@ -162,7 +286,7 @@ Status read_file_bounded(const std::string& path, u64 max_bytes, std::vector<u8>
 Status write_file_atomic(const std::string& path, const std::vector<u8>& bytes, bool sync_writes) {
   const std::string temp = path + ".tmp";
   {
-    std::FILE* file = std::fopen(temp.c_str(), "wb");
+    std::FILE* file = open_file(temp, "wb");
     if (file == nullptr) return io_error(ReasonCode::None, "cannot create temporary file: " + temp);
     const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), file);
     const bool flushed = std::fflush(file) == 0;
@@ -177,24 +301,14 @@ Status write_file_atomic(const std::string& path, const std::vector<u8>& bytes, 
     (void)remove_file(temp);
     return io_error(ReasonCode::None, "atomic replace failed: " + path);
   }
-  if (sync_writes) {
-    const std::string directory = std::filesystem::path(path).parent_path().string();
-    if (!directory.empty()) (void)sync_directory(directory);
+  if (sync_writes && !sync_parent_directory(path)) {
+    return io_error(ReasonCode::None, "cannot flush the directory of file: " + path);
   }
   return Status::success();
 }
 
 Status append_file(const std::string& path, const std::vector<u8>& bytes, bool sync_writes) {
-  std::FILE* file = std::fopen(path.c_str(), "ab");
-  if (file == nullptr) return io_error(ReasonCode::None, "cannot append to file: " + path);
-  const std::size_t written = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), file);
-  const bool flushed = std::fflush(file) == 0;
-  const bool synced = !sync_writes || flush_stream(file);
-  const bool closed = std::fclose(file) == 0;
-  if (written != bytes.size() || !flushed || !synced || !closed) {
-    return io_error(ReasonCode::None, "append failed: " + path);
-  }
-  return Status::success();
+  return append_bytes(path, bytes, sync_writes, nullptr);
 }
 
 Status remove_file(const std::string& path) {
@@ -234,6 +348,7 @@ Status Store::open(StoreOptions options) {
   Status status = ensure_directory();
   if (!status.ok()) return status;
   open_ = true;
+  journal_scanned_ = false;
   journal_bytes_ = 0;
   journal_records_ = 0;
   std::error_code ec;
@@ -244,6 +359,7 @@ Status Store::open(StoreOptions options) {
 
 void Store::close() {
   open_ = false;
+  journal_scanned_ = false;
   journal_bytes_ = 0;
   journal_records_ = 0;
 }
@@ -286,9 +402,23 @@ Status Store::load(DurableState& state, LoadReport& report) {
   }
   report = LoadReport{};
   std::vector<u8> bytes;
-  Status status = read_file_bounded(state_path(), options_.max_state_bytes + kStateHeaderBytes + 32, bytes);
+  Status status =
+      read_file_bounded(state_path(), add_sat(options_.max_state_bytes, kStateHeaderBytes + 32), bytes);
   if (!status.ok()) {
     if (status.code == StatusCode::NotFound) {
+      // The state file is written before the first journal record, so a journal
+      // that holds bytes proves that durable state existed. Starting afresh
+      // beside it would forget the epoch, the fences and the counters.
+      std::error_code ec;
+      const auto journal_status = examine(journal_path(), ec);
+      if (journal_status.type() != std::filesystem::file_type::not_found) {
+        const std::uintmax_t journal_size = std::filesystem::file_size(journal_path(), ec);
+        if (ec) return io_error(ReasonCode::None, "cannot examine file: " + journal_path());
+        if (journal_size != 0) {
+          return corrupt(ReasonCode::PersistenceCorrupt,
+                         "the state file is missing although the journal holds records");
+        }
+      }
       report.outcome = LoadOutcome::Fresh;
       report.reason = ReasonCode::PersistenceNotInitialized;
       report.detail = "no durable state present";
@@ -365,6 +495,15 @@ Status Store::load(DurableState& state, LoadReport& report) {
       merged.erase(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(excess));
     }
     decoded.audit = std::move(merged);
+    // The state file already contains every decision up to its counter, and it
+    // may hold later changes such as the fences of an epoch advance. Only the
+    // records behind that counter are news; older ones would undo those changes.
+    const u64 contained = decoded.decisions_issued;
+    records.erase(std::remove_if(records.begin(), records.end(),
+                                 [contained](const AuditRecord& record) {
+                                   return record.id.value() <= contained;
+                                 }),
+                  records.end());
     ReplayReport replay;
     Status replay_status = rebuild_from_audit(decoded, records, replay);
     if (!replay_status.ok()) return replay_status;
@@ -376,7 +515,7 @@ Status Store::load(DurableState& state, LoadReport& report) {
   // Dynamic evidence is never restored: its generations survive, its content
   // does not, so every slot requires revalidation.
   for (auto& slot : decoded.evidence) slot.revalidation_required = true;
-  decoded.journal_records = records.size();
+  decoded.journal_records = report.journal_records;
   state = std::move(decoded);
   return Status::success();
 }
@@ -389,13 +528,21 @@ Status Store::append_audit(const AuditRecord& record) {
   std::vector<u8> payload;
   Status status = serialize_audit_record(record, payload);
   if (!status.ok()) return status;
+  if (!journal_scanned_) {
+    // Nothing is known about the end of the file yet: a torn tail is recovered
+    // before the first record is written behind it.
+    std::vector<AuditRecord> existing;
+    LoadReport report;
+    status = load_journal(existing, report);
+    if (!status.ok()) return status;
+  }
   std::vector<u8> frame = make_journal_frame(payload);
-  if (journal_bytes_ + frame.size() > options_.max_journal_bytes ||
+  if (add_sat(journal_bytes_, frame.size()) > options_.max_journal_bytes ||
       journal_records_ + 1 > options_.max_journal_records) {
     return Status::failure(StatusCode::Overflow, ReasonCode::PersistenceTooLarge,
                            "journal bound reached; compaction required");
   }
-  status = append_file(journal_path(), frame, options_.sync_writes);
+  status = append_bytes(journal_path(), frame, options_.sync_writes, &journal_bytes_);
   if (!status.ok()) return status;
   journal_bytes_ += frame.size();
   journal_records_ += 1;
@@ -410,13 +557,15 @@ Status Store::load_journal(std::vector<AuditRecord>& records, LoadReport& report
   records.clear();
   report = LoadReport{};
   report.outcome = LoadOutcome::Fresh;
+  journal_scanned_ = false;
   journal_bytes_ = 0;
   journal_records_ = 0;
   std::vector<u8> bytes;
-  Status status = read_file_bounded(journal_path(), options_.max_journal_bytes + (1ULL << 20), bytes);
+  Status status = read_file_bounded(journal_path(), add_sat(options_.max_journal_bytes, 1ULL << 20), bytes);
   if (!status.ok()) {
-    if (status.code == StatusCode::NotFound) return Status::success();
-    return status;
+    if (status.code != StatusCode::NotFound) return status;
+    journal_scanned_ = true;
+    return Status::success();
   }
   std::size_t offset = 0;
   std::size_t damaged_from = bytes.size();
@@ -441,11 +590,13 @@ Status Store::load_journal(std::vector<AuditRecord>& records, LoadReport& report
       damaged = true;
       break;
     }
-    if (version != kJournalFormatVersion || payload_length > options_.max_state_bytes) {
+    // The payload of a later format may be longer than any record of this one.
+    if (version < kJournalFormatVersion ||
+        (version == kJournalFormatVersion && payload_length > kMaxJournalPayloadBytes)) {
       damaged = true;
       break;
     }
-    if (bytes.size() - offset < payload_length + 32) {
+    if (bytes.size() - offset < 32 || bytes.size() - offset - 32 < payload_length) {
       damaged = true;
       break;
     }
@@ -459,21 +610,22 @@ Status Store::load_journal(std::vector<AuditRecord>& records, LoadReport& report
       damaged = true;
       break;
     }
+    // An intact frame is not a torn tail. One this version cannot read is
+    // refused; cutting it off would destroy the records of another version.
+    if (version != kJournalFormatVersion) {
+      return Status::failure(StatusCode::Unsupported, ReasonCode::PersistenceVersionUnsupported,
+                             "unsupported journal format version " + std::to_string(version));
+    }
     AuditRecord record;
     Status record_status = deserialize_audit_record(payload, record);
-    if (!record_status.ok()) {
-      damaged = true;
-      break;
-    }
+    if (!record_status.ok()) return record_status;
+    // More records than the configured bound are no damage either: they are kept,
+    // and the next append asks for compaction.
     records.push_back(std::move(record));
     offset += payload_length + 32;
-    if (records.size() > options_.max_journal_records) {
-      damaged = true;
-      break;
-    }
   }
   report.journal_records = records.size();
-  report.journal_bytes_recovered = offset;
+  report.journal_bytes_recovered = damaged ? damaged_from : offset;
   if (damaged) {
     report.outcome = LoadOutcome::Recovered;
     report.reason = ReasonCode::PersistenceJournalPartial;
@@ -495,6 +647,7 @@ Status Store::load_journal(std::vector<AuditRecord>& records, LoadReport& report
     report.outcome = records.empty() ? LoadOutcome::Fresh : LoadOutcome::Loaded;
     journal_bytes_ = offset;
   }
+  journal_scanned_ = true;
   journal_records_ = records.size();
   return Status::success();
 }
@@ -504,23 +657,41 @@ Status Store::compact_journal(const std::vector<AuditRecord>& records, u64 keep)
     return Status::failure(StatusCode::InvalidArgument, ReasonCode::PersistenceNotInitialized,
                            "store is not open");
   }
-  if (keep > options_.max_journal_records) keep = options_.max_journal_records;
-  const std::size_t begin = records.size() > keep ? records.size() - static_cast<std::size_t>(keep) : 0;
-  std::vector<u8> rebuilt;
-  u64 kept = 0;
-  for (std::size_t i = begin; i < records.size(); ++i) {
+  // A journal filled up to its bound would refuse the next append and every one
+  // after it, so room for a further record always remains. When the requested
+  // records do not fit, half of the bound is used, so that compaction does not
+  // follow every append. The newest records are the ones that stay.
+  if (keep >= options_.max_journal_records) keep = options_.max_journal_records / 2;
+  const u64 room = options_.max_journal_bytes > kMaxJournalFrameBytes
+                       ? options_.max_journal_bytes - kMaxJournalFrameBytes
+                       : 0;
+  std::vector<std::vector<u8>> frames;   // newest first
+  u64 total = 0;
+  for (std::size_t i = records.size(); i > 0 && frames.size() < keep; --i) {
     std::vector<u8> payload;
-    Status status = serialize_audit_record(records[i], payload);
+    Status status = serialize_audit_record(records[i - 1], payload);
     if (!status.ok()) return status;
-    const std::vector<u8> frame = make_journal_frame(payload);
-    if (rebuilt.size() + frame.size() > options_.max_journal_bytes) break;
-    rebuilt.insert(rebuilt.end(), frame.begin(), frame.end());
-    ++kept;
+    std::vector<u8> frame = make_journal_frame(payload);
+    if (total + frame.size() > room) {
+      while (frames.size() > 1 && total > room / 2) {
+        total -= frames.back().size();
+        frames.pop_back();
+      }
+      break;
+    }
+    total += frame.size();
+    frames.push_back(std::move(frame));
+  }
+  std::vector<u8> rebuilt;
+  rebuilt.reserve(static_cast<std::size_t>(total));
+  for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
+    rebuilt.insert(rebuilt.end(), frame->begin(), frame->end());
   }
   Status status = write_file_atomic(journal_path(), rebuilt, options_.sync_writes);
   if (!status.ok()) return status;
+  journal_scanned_ = true;
   journal_bytes_ = rebuilt.size();
-  journal_records_ = kept;
+  journal_records_ = frames.size();
   return Status::success();
 }
 

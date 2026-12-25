@@ -56,18 +56,21 @@ class Store {
   std::string journal_path() const;
 
   // Loads durable state and recovers the journal. A missing state file yields
-  // Fresh; a corrupt state file is an error (never silently ignored).
+  // Fresh; a corrupt state file is an error (never silently ignored), and so is
+  // a state file that is missing while the journal still holds records.
   Status load(DurableState& state, LoadReport& report);
 
   // Atomic, integrity-checked state replacement.
   Status save(const DurableState& state);
 
   // Appends one journal record. Returns Overflow (with the journal left intact)
-  // when the configured bound is reached so the caller can compact first.
+  // when the configured bound is reached so the caller can compact first. The
+  // bytes of an append that failed are removed before the next record follows.
   Status append_audit(const AuditRecord& record);
 
   Status load_journal(std::vector<AuditRecord>& records, LoadReport& report);
-  // Rewrites the journal with the newest `keep` records.
+  // Rewrites the journal with the newest `keep` records, or with fewer when the
+  // configured bounds would leave no room for the next append.
   Status compact_journal(const std::vector<AuditRecord>& records, u64 keep);
 
   u64 journal_bytes() const { return journal_bytes_; }
@@ -77,6 +80,7 @@ class Store {
   Status ensure_directory();
   StoreOptions options_;
   bool open_{false};
+  bool journal_scanned_{false};   // journal_bytes_ is the end of the last valid frame
   u64 journal_bytes_{0};
   u64 journal_records_{0};
 };
